@@ -11,10 +11,11 @@ import yaml
 # 確保從 scripts 目錄直接載入，避免 catkin relay exec() 的 import 問題
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
 import rospy
-from geometry_msgs.msg import PoseStamped, WrenchStamped
+from geometry_msgs.msg import Point, PoseStamped, WrenchStamped
 from std_msgs.msg import String
+from visualization_msgs.msg import Marker, MarkerArray
 from tf.transformations import quaternion_matrix, quaternion_multiply, quaternion_from_euler, quaternion_from_matrix
-from moveit_commander import MoveGroupCommander, roscpp_initialize
+from moveit_commander import MoveGroupCommander, PlanningSceneInterface, roscpp_initialize
 from moveit_msgs.msg import MoveItErrorCodes
 from moveit_msgs.srv import GetPositionIK, GetPositionIKRequest
 import tf2_ros, tf2_geometry_msgs
@@ -47,17 +48,98 @@ class SemanticGraspController:
         self.vel_scale = float(self._get_param("~vel_scale", None, 0.10))
         self.acc_scale = float(self._get_param("~acc_scale", None, 0.10))
 
-        self.use_dynamic_handover = bool(self._get_param(
+        legacy_dynamic_handover = bool(self._get_param(
             "~use_dynamic_handover", "/semantic_handover/use_dynamic_handover", True))
+        self.enable_handover_fine_adjust = bool(self._get_param(
+            "~enable_handover_fine_adjust",
+            "/semantic_handover/enable_handover_fine_adjust",
+            legacy_dynamic_handover))
+        # Backward-compatible alias: old use_dynamic_handover now means optional
+        # fine adjustment after reaching the default handover pose.
+        self.use_dynamic_handover = self.enable_handover_fine_adjust
         # 固定交接點（物體位置，即指尖/TCP 位置，非 tool0）
         self.handover_object_xyz = self._get_param(
             "~handover_object_xyz", None, [0.1606, 0.2881, 0.1554])
+        default_handover_pose = self._get_param(
+            "~default_handover_pose",
+            "/semantic_handover/default_handover_pose",
+            {"xyz": [0.1606, 0.2881, 0.1554], "rpy_deg": [180.0, 0.0, 0.0]})
+        self.default_handover_pose_xyz, self.default_handover_pose_rpy_deg = \
+            self._parse_pose_config(
+                default_handover_pose,
+                fallback_xyz=self.handover_object_xyz,
+                fallback_rpy=[180.0, 0.0, 0.0])
+        self.handover_stop_at_zone_entry = bool(self._get_param(
+            "~handover_stop_at_zone_entry",
+            "/semantic_handover/handover_stop_at_zone_entry",
+            True))
+        self.handover_zone_center_xyz = np.array(
+            self._get_param(
+                "~handover_zone_center_xyz",
+                "/semantic_handover/handover_zone_center_xyz",
+                self.default_handover_pose_xyz.tolist()),
+            dtype=float)
+        self.handover_zone_half_extents_xyz = np.array(
+            self._get_param(
+                "~handover_zone_half_extents_xyz",
+                "/semantic_handover/handover_zone_half_extents_xyz",
+                [0.15, 0.20, 0.08]),
+            dtype=float)
+        self.handover_zone_yaw_deg = float(self._get_param(
+            "~handover_zone_yaw_deg",
+            "/semantic_handover/handover_zone_yaw_deg",
+            0.0))
+        self.handover_zone_entry_margin = float(self._get_param(
+            "~handover_zone_entry_margin",
+            "/semantic_handover/handover_zone_entry_margin",
+            0.02))
+        self._update_handover_zone_rotation()
         self.handover_object_offset_xyz = np.array(
             self._get_param(
                 "~handover_object_offset_xyz",
                 "/semantic_handover/handover_object_offset_xyz",
                 [0.0, 0.0, 0.0]),
             dtype=float)
+        self.handover_keepout_radius = float(self._get_param(
+            "~handover_keepout_radius",
+            "/semantic_handover/handover_keepout_radius",
+            0.15))
+        self.handover_distance_from_hand = float(self._get_param(
+            "~handover_distance_from_hand",
+            "/semantic_handover/handover_distance_from_hand",
+            0.20))
+        legacy_max_adjust = float(self._get_param(
+            "~handover_fine_adjust_max_translation",
+            "/semantic_handover/handover_fine_adjust_max_translation",
+            0.12))
+        self.handover_max_adjust = float(self._get_param(
+            "~handover_max_adjust",
+            "/semantic_handover/handover_max_adjust",
+            legacy_max_adjust))
+        self.handover_min_hand_distance = float(self._get_param(
+            "~handover_min_hand_distance",
+            "/semantic_handover/handover_min_hand_distance",
+            0.12))
+        self.handover_max_hand_distance = float(self._get_param(
+            "~handover_max_hand_distance",
+            "/semantic_handover/handover_max_hand_distance",
+            0.50))
+        self.handover_z_min = float(self._get_param(
+            "~handover_z_min",
+            "/semantic_handover/handover_z_min",
+            0.15))
+        self.handover_z_max = float(self._get_param(
+            "~handover_z_max",
+            "/semantic_handover/handover_z_max",
+            0.45))
+        self.handover_fine_adjust_vel_scale = float(self._get_param(
+            "~handover_fine_adjust_vel_scale",
+            "/semantic_handover/handover_fine_adjust_vel_scale",
+            0.05))
+        self.handover_fine_adjust_acc_scale = float(self._get_param(
+            "~handover_fine_adjust_acc_scale",
+            "/semantic_handover/handover_fine_adjust_acc_scale",
+            0.05))
         # 待機點（tool0 位置，固定姿態）
         self.ready_xyz = self._get_param("~ready_xyz", None, [-0.2456, 0.2653, 0.2889])
         self.hand_state_topic = self._get_param(
@@ -66,6 +148,14 @@ class SemanticGraspController:
         self.user_cmd_topic = self._get_param(
             "~user_cmd_topic", "/semantic_handover/user_cmd_topic",
             "/semantic_handover/user_cmd")
+        self.safety_marker_topic = self._get_param(
+            "~safety_marker_topic",
+            "/semantic_handover/safety_marker_topic",
+            "/semantic_handover/safety_markers")
+        self.safety_marker_enabled = bool(self._get_param(
+            "~safety_marker_enabled",
+            "/semantic_handover/safety_marker_enabled",
+            True))
         self.hand_state_stability_threshold = float(
             self._get_param(
                 "~hand_state_stability_threshold",
@@ -79,6 +169,38 @@ class SemanticGraspController:
             "~handover_force_threshold", "/semantic_handover/force_release_threshold", 10.0))
         self.handover_timeout = float(self._get_param(
             "~handover_timeout", "/semantic_handover/force_release_timeout", 30.0))
+        self.release_hold_time = float(self._get_param(
+            "~release_hold_time",
+            "/semantic_handover/release_hold_time",
+            0.5))
+        self.release_requires_stable_hand = bool(self._get_param(
+            "~release_requires_stable_hand",
+            "/semantic_handover/release_requires_stable_hand",
+            True))
+        self.handover_tracking_enabled = bool(self._get_param(
+            "~handover_tracking_enabled",
+            "/semantic_handover/handover_tracking_enabled",
+            False))
+        self.handover_tracking_hz = float(self._get_param(
+            "~handover_tracking_hz",
+            "/semantic_handover/handover_tracking_hz",
+            2.0))
+        self.handover_replan_interval = float(self._get_param(
+            "~handover_replan_interval",
+            "/semantic_handover/handover_replan_interval",
+            1.0))
+        self.handover_replan_min_delta = float(self._get_param(
+            "~handover_replan_min_delta",
+            "/semantic_handover/handover_replan_min_delta",
+            0.03))
+        self.handover_track_max_step = float(self._get_param(
+            "~handover_track_max_step",
+            "/semantic_handover/handover_track_max_step",
+            0.05))
+        self.handover_tracking_settle_time = float(self._get_param(
+            "~handover_tracking_settle_time",
+            "/semantic_handover/handover_tracking_settle_time",
+            0.5))
         self.handover_config_path = self._get_param(
             "~handover_config_path", None, default_config_path)
         self._handover_config_mtime = None
@@ -86,6 +208,13 @@ class SemanticGraspController:
         self._wrench_force = np.zeros(3)
         self._latest_hand_state = None
         self._abort_requested = False
+        self._active_handover_orientation = None
+        self.table_collision_enabled = bool(self._get_param("~table_collision_enabled", None, True))
+        self.table_collision_name = self._get_param("~table_collision_name", None, "safety_table")
+        self.table_collision_size = tuple(float(v) for v in self._get_param(
+            "~table_collision_size", None, [1.5, 1.5, 0.01]))
+        self.table_collision_z = float(self._get_param("~table_collision_z", None, -0.05))
+        self.pause_after_grasp = bool(self._get_param("~pause_after_grasp", None, False))
 
         # 夾爪
         self.grip_ip    = rospy.get_param("~gripper_ip",   "192.168.86.7")
@@ -95,6 +224,7 @@ class SemanticGraspController:
 
         # ---- 2. 初始化 ----
         roscpp_initialize([])
+        self.scene = PlanningSceneInterface()
         self.group = MoveGroupCommander(self.move_group)
         self.group.set_max_velocity_scaling_factor(self.vel_scale)
         self.group.set_max_acceleration_scaling_factor(self.acc_scale)
@@ -138,15 +268,19 @@ class SemanticGraspController:
         rospy.Subscriber("/wrench", WrenchStamped, self._wrench_cb)
         rospy.Subscriber(self.hand_state_topic, String, self._hand_state_cb, queue_size=1)
         rospy.Subscriber(self.user_cmd_topic, String, self._user_cmd_cb, queue_size=1)
+        self.safety_marker_pub = rospy.Publisher(
+            self.safety_marker_topic, MarkerArray, queue_size=1, latch=True)
 
         rospy.loginfo("[p2p] 啟動完成，等待目標姿態...")
         rospy.loginfo("[p2p] 隨時回待機點: rostopic pub /semantic_grasp/go_home std_msgs/String 'go' -1")
         rospy.loginfo(
-            "[p2p] handover mode=%s, hand_state=%s, user_cmd=%s",
-            "dynamic" if self.use_dynamic_handover else "static",
+            "[p2p] handover fine_adjust=%s, hand_state=%s, user_cmd=%s",
+            self.enable_handover_fine_adjust,
             self.hand_state_topic,
             self.user_cmd_topic)
+        self._ensure_virtual_table()
         self._reload_handover_config_if_needed(force=True)
+        self._publish_handover_safety_markers()
 
     # ------------------------------------------------------------------ #
     #  ROS callbacks                                                       #
@@ -287,6 +421,48 @@ class SemanticGraspController:
             return rospy.get_param(shared_name)
         return default
 
+    def _parse_pose_config(self, value, fallback_xyz, fallback_rpy):
+        xyz = fallback_xyz
+        rpy = fallback_rpy
+        if isinstance(value, dict):
+            xyz = value.get("xyz", value.get("position", xyz))
+            rpy = value.get("rpy_deg", value.get("rpy", rpy))
+        elif isinstance(value, (list, tuple)):
+            if len(value) >= 6:
+                xyz = value[:3]
+                rpy = value[3:6]
+            elif len(value) >= 3:
+                xyz = value[:3]
+
+        xyz = np.array(xyz, dtype=float)
+        rpy = np.array(rpy, dtype=float)
+        if xyz.shape[0] != 3 or rpy.shape[0] != 3:
+            raise ValueError("handover pose config must provide xyz and rpy_deg with 3 values each")
+        return xyz, rpy
+
+    def _ensure_virtual_table(self):
+        if not self.table_collision_enabled:
+            rospy.loginfo("[p2p] 已停用虛擬桌面防護")
+            return
+
+        rospy.loginfo("[p2p] 建立虛擬桌面防護...")
+        rospy.sleep(1.0)
+        table_pose = PoseStamped()
+        table_pose.header.frame_id = self.base_frame
+        table_pose.pose.position.z = self.table_collision_z
+        table_pose.pose.orientation.w = 1.0
+        self.scene.add_box(
+            self.table_collision_name,
+            table_pose,
+            size=self.table_collision_size)
+        rospy.loginfo(
+            "[p2p] 虛擬桌面防護已就位 name=%s z=%.3f size=(%.3f, %.3f, %.3f)",
+            self.table_collision_name,
+            self.table_collision_z,
+            self.table_collision_size[0],
+            self.table_collision_size[1],
+            self.table_collision_size[2])
+
     def _load_handover_config(self):
         if not self.handover_config_path or not os.path.exists(self.handover_config_path):
             return None
@@ -313,11 +489,59 @@ class SemanticGraspController:
         if cfg is None:
             return
 
-        self.use_dynamic_handover = bool(cfg.get("use_dynamic_handover", self.use_dynamic_handover))
+        self.enable_handover_fine_adjust = bool(cfg.get(
+            "enable_handover_fine_adjust",
+            cfg.get("use_dynamic_handover", self.enable_handover_fine_adjust)))
+        self.use_dynamic_handover = self.enable_handover_fine_adjust
+        if "default_handover_pose" in cfg:
+            self.default_handover_pose_xyz, self.default_handover_pose_rpy_deg = \
+                self._parse_pose_config(
+                    cfg.get("default_handover_pose"),
+                    fallback_xyz=self.default_handover_pose_xyz,
+                    fallback_rpy=self.default_handover_pose_rpy_deg)
+        self.handover_stop_at_zone_entry = bool(cfg.get(
+            "handover_stop_at_zone_entry",
+            self.handover_stop_at_zone_entry))
+        self.handover_zone_center_xyz = np.array(
+            cfg.get("handover_zone_center_xyz", self.handover_zone_center_xyz.tolist()),
+            dtype=float)
+        self.handover_zone_half_extents_xyz = np.array(
+            cfg.get("handover_zone_half_extents_xyz", self.handover_zone_half_extents_xyz.tolist()),
+            dtype=float)
+        self.handover_zone_yaw_deg = float(cfg.get(
+            "handover_zone_yaw_deg",
+            self.handover_zone_yaw_deg))
+        self.handover_zone_entry_margin = float(cfg.get(
+            "handover_zone_entry_margin",
+            self.handover_zone_entry_margin))
+        self._update_handover_zone_rotation()
         self.handover_object_offset_xyz = np.array(
             cfg.get("handover_object_offset_xyz", self.handover_object_offset_xyz.tolist()),
             dtype=float,
         )
+        self.handover_keepout_radius = float(cfg.get(
+            "handover_keepout_radius",
+            self.handover_keepout_radius))
+        self.handover_distance_from_hand = float(cfg.get(
+            "handover_distance_from_hand",
+            self.handover_distance_from_hand))
+        self.handover_max_adjust = float(cfg.get(
+            "handover_max_adjust",
+            cfg.get("handover_fine_adjust_max_translation", self.handover_max_adjust)))
+        self.handover_min_hand_distance = float(cfg.get(
+            "handover_min_hand_distance",
+            self.handover_min_hand_distance))
+        self.handover_max_hand_distance = float(cfg.get(
+            "handover_max_hand_distance",
+            self.handover_max_hand_distance))
+        self.handover_z_min = float(cfg.get("handover_z_min", self.handover_z_min))
+        self.handover_z_max = float(cfg.get("handover_z_max", self.handover_z_max))
+        self.handover_fine_adjust_vel_scale = float(cfg.get(
+            "handover_fine_adjust_vel_scale",
+            self.handover_fine_adjust_vel_scale))
+        self.handover_fine_adjust_acc_scale = float(cfg.get(
+            "handover_fine_adjust_acc_scale",
+            self.handover_fine_adjust_acc_scale))
         self.hand_state_stability_threshold = float(
             cfg.get("hand_state_stability_threshold", self.hand_state_stability_threshold))
         self.handover_hand_timeout = float(
@@ -326,20 +550,75 @@ class SemanticGraspController:
             cfg.get("force_release_threshold", self.handover_force_threshold))
         self.handover_timeout = float(
             cfg.get("force_release_timeout", self.handover_timeout))
+        self.release_hold_time = float(cfg.get(
+            "release_hold_time",
+            self.release_hold_time))
+        self.release_requires_stable_hand = bool(cfg.get(
+            "release_requires_stable_hand",
+            self.release_requires_stable_hand))
+        self.handover_tracking_enabled = bool(cfg.get(
+            "handover_tracking_enabled",
+            self.handover_tracking_enabled))
+        self.handover_tracking_hz = float(cfg.get(
+            "handover_tracking_hz",
+            self.handover_tracking_hz))
+        self.handover_replan_interval = float(cfg.get(
+            "handover_replan_interval",
+            self.handover_replan_interval))
+        self.handover_replan_min_delta = float(cfg.get(
+            "handover_replan_min_delta",
+            self.handover_replan_min_delta))
+        self.handover_track_max_step = float(cfg.get(
+            "handover_track_max_step",
+            self.handover_track_max_step))
+        self.handover_tracking_settle_time = float(cfg.get(
+            "handover_tracking_settle_time",
+            self.handover_tracking_settle_time))
+        self.safety_marker_enabled = bool(cfg.get(
+            "safety_marker_enabled",
+            self.safety_marker_enabled))
         self._handover_config_mtime = mtime
         rospy.loginfo(
-            "[p2p] 已重載 handover config: dynamic=%s offset=%s force_threshold=%.2f timeout=%.1f",
-            self.use_dynamic_handover,
-            self.handover_object_offset_xyz.tolist(),
+            "[p2p] 已重載 handover config: fine_adjust=%s tracking=%s default_object=%s keepout=%.3f dist=%.3f hand_range=[%.3f, %.3f] max_adjust=%.3f z=[%.3f, %.3f] safety_markers=%s force_threshold=%.2f hold=%.2fs require_hand=%s timeout=%.1f",
+            self.enable_handover_fine_adjust,
+            self.handover_tracking_enabled,
+            self.default_handover_pose_xyz.tolist(),
+            self.handover_keepout_radius,
+            self.handover_distance_from_hand,
+            self.handover_min_hand_distance,
+            self.handover_max_hand_distance,
+            self.handover_max_adjust,
+            self.handover_z_min,
+            self.handover_z_max,
+            self.safety_marker_enabled,
             self.handover_force_threshold,
+            self.release_hold_time,
+            self.release_requires_stable_hand,
             self.handover_timeout,
         )
+        self._publish_handover_safety_markers()
+
+    def _update_handover_zone_rotation(self):
+        yaw = math.radians(float(self.handover_zone_yaw_deg))
+        c = math.cos(yaw)
+        s = math.sin(yaw)
+        self.handover_zone_rot = np.array([
+            [c, -s, 0.0],
+            [s, c, 0.0],
+            [0.0, 0.0, 1.0],
+        ], dtype=float)
+        self.handover_zone_rot_inv = self.handover_zone_rot.T
 
     def _hand_state_cb(self, msg: String):
         try:
             self._latest_hand_state = json.loads(msg.data)
         except json.JSONDecodeError:
             rospy.logwarn_throttle(2.0, "[p2p] hand_state JSON 解析失敗: %s", msg.data)
+            return
+
+        palm_xyz = self._extract_palm_xyz(self._latest_hand_state)
+        if palm_xyz is not None:
+            self._publish_handover_safety_markers(palm_xyz=palm_xyz)
 
     def _user_cmd_cb(self, msg: String):
         try:
@@ -361,6 +640,173 @@ class SemanticGraspController:
     # ------------------------------------------------------------------ #
     #  Helpers                                                             #
     # ------------------------------------------------------------------ #
+    def _point_from_xyz(self, xyz):
+        point = Point()
+        point.x = float(xyz[0])
+        point.y = float(xyz[1])
+        point.z = float(xyz[2])
+        return point
+
+    def _extract_palm_xyz(self, hand_state, log_invalid=False):
+        try:
+            palm_xyz = np.array(hand_state["palm_center_3d"], dtype=float)
+        except (KeyError, TypeError, ValueError):
+            if log_invalid:
+                rospy.logwarn("[p2p] fine adjust 略過：hand_state palm_center_3d 無效")
+            return None
+        if palm_xyz.shape != (3,) or not np.all(np.isfinite(palm_xyz)):
+            if log_invalid:
+                rospy.logwarn("[p2p] fine adjust 略過：hand_state palm_center_3d 數值無效")
+            return None
+        return palm_xyz
+
+    def _make_safety_marker(self, marker_id, marker_type, stamp, ns="handover_safety"):
+        marker = Marker()
+        marker.header.frame_id = self.base_frame
+        marker.header.stamp = stamp
+        marker.ns = ns
+        marker.id = marker_id
+        marker.type = marker_type
+        marker.action = Marker.ADD
+        marker.pose.orientation.w = 1.0
+        marker.lifetime = rospy.Duration(0.0)
+        return marker
+
+    def _set_marker_color(self, marker, rgba):
+        marker.color.r = float(rgba[0])
+        marker.color.g = float(rgba[1])
+        marker.color.b = float(rgba[2])
+        marker.color.a = float(rgba[3])
+
+    def _add_sphere_marker(self, markers, marker_id, xyz, radius, rgba, stamp):
+        marker = self._make_safety_marker(marker_id, Marker.SPHERE, stamp)
+        marker.pose.position = self._point_from_xyz(xyz)
+        diameter = max(float(radius) * 2.0, 0.001)
+        marker.scale.x = diameter
+        marker.scale.y = diameter
+        marker.scale.z = diameter
+        self._set_marker_color(marker, rgba)
+        markers.markers.append(marker)
+
+    def _add_cube_marker(self, markers, marker_id, center_xyz, scale_xyz, rgba, stamp):
+        marker = self._make_safety_marker(marker_id, Marker.CUBE, stamp)
+        marker.pose.position = self._point_from_xyz(center_xyz)
+        marker.scale.x = max(float(scale_xyz[0]), 0.001)
+        marker.scale.y = max(float(scale_xyz[1]), 0.001)
+        marker.scale.z = max(float(scale_xyz[2]), 0.001)
+        self._set_marker_color(marker, rgba)
+        markers.markers.append(marker)
+
+    def _add_line_marker(self, markers, marker_id, points, rgba, stamp, width=0.01):
+        marker = self._make_safety_marker(marker_id, Marker.LINE_STRIP, stamp)
+        marker.scale.x = float(width)
+        marker.points = [self._point_from_xyz(point) for point in points]
+        self._set_marker_color(marker, rgba)
+        markers.markers.append(marker)
+
+    def _publish_handover_safety_markers(
+            self, palm_xyz=None, safe_object_pos=None, adjusted_tool0_xyz=None):
+        if not hasattr(self, "safety_marker_pub"):
+            return
+
+        stamp = rospy.Time.now()
+        markers = MarkerArray()
+        clear = Marker()
+        clear.header.frame_id = self.base_frame
+        clear.header.stamp = stamp
+        clear.action = Marker.DELETEALL
+        markers.markers.append(clear)
+
+        if not self.safety_marker_enabled:
+            self.safety_marker_pub.publish(markers)
+            return
+
+        default_object_pos = np.array(self.default_handover_pose_xyz, dtype=float)
+        default_tool0_pos = self._pose_xyz(self.make_default_handover_pose())
+        z_mid = 0.5 * (self.handover_z_min + self.handover_z_max)
+        z_height = max(self.handover_z_max - self.handover_z_min, 0.001)
+        adjust_diameter = max(self.handover_max_adjust * 2.0, 0.001)
+
+        self._add_cube_marker(
+            markers,
+            1,
+            [default_object_pos[0], default_object_pos[1], z_mid],
+            [adjust_diameter, adjust_diameter, z_height],
+            [0.2, 0.8, 0.9, 0.14],
+            stamp)
+        self._add_sphere_marker(
+            markers,
+            2,
+            default_object_pos,
+            self.handover_max_adjust,
+            [0.1, 0.7, 1.0, 0.12],
+            stamp)
+        self._add_sphere_marker(
+            markers,
+            3,
+            default_object_pos,
+            0.018,
+            [0.0, 0.45, 1.0, 0.95],
+            stamp)
+        self._add_sphere_marker(
+            markers,
+            4,
+            default_tool0_pos,
+            0.014,
+            [0.0, 0.2, 0.8, 0.95],
+            stamp)
+
+        if palm_xyz is not None:
+            self._add_sphere_marker(
+                markers,
+                10,
+                palm_xyz,
+                self.handover_keepout_radius,
+                [1.0, 0.25, 0.1, 0.18],
+                stamp)
+            self._add_sphere_marker(
+                markers,
+                12,
+                palm_xyz,
+                0.015,
+                [1.0, 0.05, 0.05, 0.95],
+                stamp)
+
+        if safe_object_pos is not None:
+            self._add_sphere_marker(
+                markers,
+                20,
+                safe_object_pos,
+                0.02,
+                [0.0, 1.0, 0.35, 0.95],
+                stamp)
+            if palm_xyz is not None:
+                self._add_line_marker(
+                    markers,
+                    21,
+                    [palm_xyz, safe_object_pos],
+                    [0.0, 1.0, 0.35, 0.8],
+                    stamp)
+
+        if adjusted_tool0_xyz is not None:
+            self._add_sphere_marker(
+                markers,
+                30,
+                adjusted_tool0_xyz,
+                0.017,
+                [0.65, 0.25, 1.0, 0.95],
+                stamp)
+            if safe_object_pos is not None:
+                self._add_line_marker(
+                    markers,
+                    31,
+                    [adjusted_tool0_xyz, safe_object_pos],
+                    [0.65, 0.25, 1.0, 0.65],
+                    stamp,
+                    width=0.006)
+
+        self.safety_marker_pub.publish(markers)
+
     def _normalize_start_state(self):
         """將超出 [-2π, 2π] 的關節值 wrap 回範圍內，避免 MoveIt 拒絕規劃"""
         state = self.group.get_current_state()
@@ -436,7 +882,9 @@ class SemanticGraspController:
         rospy.loginfo("[p2p] 採用最近 IK 分支作為 joint target")
         return joint_target
 
-    def joint_plan_execute(self, ps_target, label="目標點", n_attempts=3, execute=True):
+    def joint_plan_execute(
+            self, ps_target, label="目標點", n_attempts=3, execute=True,
+            log_failure_as_error=True):
         """多次規劃取最短關節路徑，可選擇只規劃不執行（供安全確認用）"""
         self._normalize_start_state()
         joint_target = self.solve_nearest_ik(ps_target) if self.prefer_nearest_ik else None
@@ -465,7 +913,8 @@ class SemanticGraspController:
         self.group.clear_pose_targets()
 
         if best_plan is None:
-            rospy.logerr(f"[p2p] {label} 規劃失敗（{n_attempts} 次均無解）")
+            log_fn = rospy.logerr if log_failure_as_error else rospy.logwarn
+            log_fn(f"[p2p] {label} 規劃失敗（{n_attempts} 次均無解）")
             return False, None
 
         rospy.loginfo(f"[p2p] {label} 最短路徑: {best_len:.3f} rad（{n_attempts} 次中選出）")
@@ -581,12 +1030,270 @@ class SemanticGraspController:
             ps.pose.orientation.z, ps.pose.orientation.w = qx, qy, qz, qw
         return ps
 
+    def make_default_handover_pose(self, orientation=None):
+        if orientation is None:
+            orientation = self._active_handover_orientation
+
+        if orientation is None:
+            object_pose = self.make_pose_stamped_from_xyz_rpy(
+                self.default_handover_pose_xyz,
+                self.default_handover_pose_rpy_deg)
+            # Old handover behavior kept for fallback/reference:
+            # object_pose = self.make_pose_stamped_from_xyz_rpy(
+            #     self.default_handover_pose_xyz,
+            #     self.default_handover_pose_rpy_deg)
+        else:
+            object_pose = self.make_pose_stamped(self.default_handover_pose_xyz, orientation)
+        ee_z = self.get_ee_z_axis_in_base(object_pose)
+        tool0_xyz = self.default_handover_pose_xyz - ee_z * self.tcp_offset
+        return self.make_pose_stamped(tool0_xyz, object_pose.pose.orientation)
+
+    def make_handover_entry_pose(self, from_tool0_pose, orientation=None):
+        default_pose = self.make_default_handover_pose(orientation=orientation)
+        if not self.handover_stop_at_zone_entry:
+            return default_pose, np.array(self.default_handover_pose_xyz, dtype=float), False
+
+        current_ee_z = self.get_ee_z_axis_in_base(from_tool0_pose)
+        start_object_pos = self._pose_xyz(from_tool0_pose) + current_ee_z * self.tcp_offset
+        center = np.array(self.handover_zone_center_xyz, dtype=float)
+        half = np.maximum(np.array(self.handover_zone_half_extents_xyz, dtype=float), 1e-6)
+        start_local = self.handover_zone_rot_inv.dot(start_object_pos - center)
+
+        if np.all(np.abs(start_local) <= half):
+            rospy.loginfo("[p2p] 抬升後物體已在 handover zone 內，使用目前位置作為 zone entry")
+            entry_object_pos = start_object_pos
+        else:
+            end_local = self.handover_zone_rot_inv.dot(
+                np.array(self.default_handover_pose_xyz, dtype=float) - center)
+            direction = end_local - start_local
+            t_enter = 0.0
+            t_exit = 1.0
+            for axis in range(3):
+                if abs(direction[axis]) < 1e-9:
+                    if start_local[axis] < -half[axis] or start_local[axis] > half[axis]:
+                        rospy.logwarn("[p2p] 無法計算 handover zone 入口，回退 default_handover_pose")
+                        return default_pose, np.array(self.default_handover_pose_xyz, dtype=float), False
+                    continue
+                t1 = (-half[axis] - start_local[axis]) / direction[axis]
+                t2 = (half[axis] - start_local[axis]) / direction[axis]
+                t_near = min(t1, t2)
+                t_far = max(t1, t2)
+                t_enter = max(t_enter, t_near)
+                t_exit = min(t_exit, t_far)
+
+            if t_enter > t_exit or t_exit < 0.0 or t_enter > 1.0:
+                rospy.logwarn("[p2p] handover zone 入口線段無交集，回退 default_handover_pose")
+                return default_pose, np.array(self.default_handover_pose_xyz, dtype=float), False
+
+            start_to_default = np.array(self.default_handover_pose_xyz, dtype=float) - start_object_pos
+            path_len = float(np.linalg.norm(start_to_default))
+            margin_t = self.handover_zone_entry_margin / max(path_len, 1e-6)
+            entry_t = min(max(t_enter, 0.0) + max(margin_t, 0.0), 1.0)
+            entry_object_pos = start_object_pos + start_to_default * entry_t
+
+        default_ee_z = self.get_ee_z_axis_in_base(default_pose)
+        entry_tool0_xyz = entry_object_pos - default_ee_z * self.tcp_offset
+        entry_pose = self.make_pose_stamped(entry_tool0_xyz, default_pose.pose.orientation)
+        rospy.loginfo(
+            "[p2p] handover zone entry object=(%.3f, %.3f, %.3f), tool0=(%.3f, %.3f, %.3f), center=(%.3f, %.3f, %.3f)",
+            entry_object_pos[0], entry_object_pos[1], entry_object_pos[2],
+            entry_tool0_xyz[0], entry_tool0_xyz[1], entry_tool0_xyz[2],
+            center[0], center[1], center[2])
+        return entry_pose, entry_object_pos, True
+
+    def _pose_xyz(self, pose_stamped):
+        return np.array([
+            pose_stamped.pose.position.x,
+            pose_stamped.pose.position.y,
+            pose_stamped.pose.position.z,
+        ], dtype=float)
+
+    def _with_pose_xyz(self, pose_stamped, xyz):
+        return self.make_pose_stamped(xyz, pose_stamped.pose.orientation)
+
+    def _limit_handover_step(self, current_pose, target_pose):
+        current_xyz = self._pose_xyz(current_pose)
+        target_xyz = self._pose_xyz(target_pose)
+        delta = target_xyz - current_xyz
+        dist = float(np.linalg.norm(delta))
+        if dist < self.handover_replan_min_delta:
+            rospy.loginfo_throttle(
+                2.0,
+                "[p2p] tracking 目標位移 %.3fm 小於門檻 %.3fm，略過",
+                dist,
+                self.handover_replan_min_delta)
+            return None
+        if dist <= self.handover_track_max_step:
+            return target_pose
+
+        limited_xyz = current_xyz + delta / max(dist, 1e-6) * self.handover_track_max_step
+        rospy.logwarn(
+            "[p2p] tracking 單次位移 %.3fm 超過上限 %.3fm，已限制步長",
+            dist,
+            self.handover_track_max_step)
+        return self._with_pose_xyz(target_pose, limited_xyz)
+
+    def compute_safe_adjusted_handover_pose(self, hand_state, current_pose=None, orientation=None):
+        default_pose = self.make_default_handover_pose(orientation=orientation)
+        if not self._is_hand_state_stable(hand_state):
+            return None
+
+        palm_xyz = self._extract_palm_xyz(hand_state, log_invalid=True)
+        if palm_xyz is None:
+            return None
+        self._publish_handover_safety_markers(palm_xyz=palm_xyz)
+
+        default_object_pos = np.array(self.default_handover_pose_xyz, dtype=float)
+        reference_pose = current_pose if current_pose is not None else default_pose
+        reference_ee_z = self.get_ee_z_axis_in_base(reference_pose)
+        reference_object_pos = (
+            self._pose_xyz(reference_pose) + reference_ee_z * self.tcp_offset
+            if current_pose is not None else default_object_pos)
+
+        object_to_hand = palm_xyz - reference_object_pos
+        distance_to_hand_now = float(np.linalg.norm(object_to_hand))
+        if distance_to_hand_now < self.handover_min_hand_distance:
+            rospy.logwarn(
+                "[p2p] fine adjust 略過：手心距目前 object %.3fm 小於下限 %.3fm",
+                distance_to_hand_now,
+                self.handover_min_hand_distance)
+            return None
+        if distance_to_hand_now > self.handover_max_hand_distance:
+            rospy.logwarn(
+                "[p2p] fine adjust 略過：手心距目前 object %.3fm 大於上限 %.3fm",
+                distance_to_hand_now,
+                self.handover_max_hand_distance)
+            return None
+        if distance_to_hand_now < 1e-6:
+            rospy.logwarn("[p2p] fine adjust 略過：目前 object pose 與 palm 過近，方向無法定義")
+            return None
+        direction_to_hand = object_to_hand / distance_to_hand_now
+
+        if current_pose is not None:
+            safe_distance = self.handover_keepout_radius + 0.005
+            if distance_to_hand_now <= safe_distance + self.handover_replan_min_delta:
+                rospy.loginfo_throttle(
+                    2.0,
+                    "[p2p] tracking 已接近 hand keepout 邊界 hand_dist=%.3f keepout=%.3f",
+                    distance_to_hand_now,
+                    self.handover_keepout_radius)
+                return None
+            safe_object_pos = palm_xyz - direction_to_hand * safe_distance
+        else:
+            direction_from_hand_to_default = default_object_pos - palm_xyz
+            direction_norm = np.linalg.norm(direction_from_hand_to_default)
+            if direction_norm < 1e-6:
+                rospy.logwarn("[p2p] fine adjust 略過：default object pose 與 palm 過近，方向無法定義")
+                return None
+            direction_from_hand_to_default = direction_from_hand_to_default / direction_norm
+            safe_object_pos = palm_xyz + direction_from_hand_to_default * self.handover_distance_from_hand
+            adjust_vec = safe_object_pos - default_object_pos
+            adjust_norm = np.linalg.norm(adjust_vec)
+            if adjust_norm > self.handover_max_adjust:
+                adjust_vec = adjust_vec / max(adjust_norm, 1e-6) * self.handover_max_adjust
+                safe_object_pos = default_object_pos + adjust_vec
+                rospy.logwarn(
+                    "[p2p] fine adjust 位移 %.3fm 超過上限 %.3fm，已 clamp",
+                    adjust_norm,
+                    self.handover_max_adjust)
+
+        distance_to_hand = float(np.linalg.norm(safe_object_pos - palm_xyz))
+        if distance_to_hand < self.handover_keepout_radius:
+            rospy.logwarn(
+                "[p2p] fine adjust 略過：safe_object_pos 距手心 %.3fm 小於 keepout %.3fm",
+                distance_to_hand,
+                self.handover_keepout_radius)
+            self._publish_handover_safety_markers(
+                palm_xyz=palm_xyz,
+                safe_object_pos=safe_object_pos)
+            return None
+
+        if safe_object_pos[2] < self.handover_z_min or safe_object_pos[2] > self.handover_z_max:
+            rospy.logwarn(
+                "[p2p] fine adjust 略過：safe_object_pos z=%.3f 超出 [%.3f, %.3f]",
+                safe_object_pos[2],
+                self.handover_z_min,
+                self.handover_z_max)
+            self._publish_handover_safety_markers(
+                palm_xyz=palm_xyz,
+                safe_object_pos=safe_object_pos)
+            return None
+
+        ee_z = self.get_ee_z_axis_in_base(default_pose)
+        adjusted_tool0_xyz = safe_object_pos - ee_z * self.tcp_offset
+        tool0_distance_to_hand = float(np.linalg.norm(adjusted_tool0_xyz - palm_xyz))
+        if tool0_distance_to_hand < self.handover_keepout_radius:
+            rospy.logwarn(
+                "[p2p] fine adjust 略過：adjusted tool0 距手心 %.3fm 小於 keepout %.3fm",
+                tool0_distance_to_hand,
+                self.handover_keepout_radius)
+            self._publish_handover_safety_markers(
+                palm_xyz=palm_xyz,
+                safe_object_pos=safe_object_pos,
+                adjusted_tool0_xyz=adjusted_tool0_xyz)
+            return None
+        adjusted_pose = self.make_pose_stamped(
+            adjusted_tool0_xyz,
+            default_pose.pose.orientation)
+        self._publish_handover_safety_markers(
+            palm_xyz=palm_xyz,
+            safe_object_pos=safe_object_pos,
+            adjusted_tool0_xyz=adjusted_tool0_xyz)
+        rospy.loginfo("[p2p] fine adjust hand palm = (%.3f, %.3f, %.3f)", *palm_xyz)
+        rospy.loginfo(
+            "[p2p] fine adjust object = (%.3f, %.3f, %.3f), tool0 = (%.3f, %.3f, %.3f), hand_dist=%.3f, tool0_hand_dist=%.3f, from_current=%.3f, adjust=%.3f",
+            safe_object_pos[0], safe_object_pos[1], safe_object_pos[2],
+            adjusted_tool0_xyz[0], adjusted_tool0_xyz[1], adjusted_tool0_xyz[2],
+            distance_to_hand,
+            tool0_distance_to_hand,
+            float(np.linalg.norm(safe_object_pos - reference_object_pos)),
+            float(np.linalg.norm(safe_object_pos - default_object_pos)))
+        return adjusted_pose
+
+    def try_fine_adjust_handover_pose(self, hand_state, current_pose=None, orientation=None):
+        adjusted_pose = self.compute_safe_adjusted_handover_pose(
+            hand_state,
+            current_pose=current_pose,
+            orientation=orientation)
+        if adjusted_pose is None:
+            return None
+        if current_pose is not None:
+            adjusted_pose = self._limit_handover_step(current_pose, adjusted_pose)
+            if adjusted_pose is None:
+                return None
+
+        old_vel, old_acc = self.vel_scale, self.acc_scale
+        self.group.set_max_velocity_scaling_factor(self.handover_fine_adjust_vel_scale)
+        self.group.set_max_acceleration_scaling_factor(self.handover_fine_adjust_acc_scale)
+        try:
+            ok, plan = self.joint_plan_execute(
+                adjusted_pose,
+                "交接微調",
+                execute=False,
+                log_failure_as_error=False)
+            if not ok or plan is None:
+                rospy.logwarn("[p2p] fine adjust 規劃失敗，維持 default_handover_pose")
+                return None
+            rospy.loginfo(
+                "[p2p] 低速執行交接微調 vel=%.2f acc=%.2f",
+                self.handover_fine_adjust_vel_scale,
+                self.handover_fine_adjust_acc_scale)
+            if not self.group.execute(plan, wait=True):
+                rospy.logwarn("[p2p] fine adjust 執行失敗，維持目前姿態等待交接")
+                return None
+            self.group.stop()
+            return adjusted_pose
+        finally:
+            self.group.set_max_velocity_scaling_factor(old_vel)
+            self.group.set_max_acceleration_scaling_factor(old_acc)
+
     def _wrench_cb(self, msg: WrenchStamped):
         f = msg.wrench.force
         self._wrench_force = np.array([f.x, f.y, f.z])
 
     def _reset_handover_command_state(self):
         self._abort_requested = False
+        self._active_handover_orientation = None
 
     def _get_recent_hand_state(self):
         state = self._latest_hand_state
@@ -620,6 +1327,11 @@ class SemanticGraspController:
         except (TypeError, ValueError):
             return False
         return stability >= self.hand_state_stability_threshold
+
+    def _release_hand_gate_ok(self):
+        if not self.release_requires_stable_hand:
+            return True
+        return self._is_hand_state_stable(self._get_recent_hand_state())
 
     def _wait_for_stable_hand_sample(self):
         self._reload_handover_config_if_needed()
@@ -689,27 +1401,110 @@ class SemanticGraspController:
 
     def _wait_for_handover(self, baseline):
         self._reload_handover_config_if_needed()
-        rospy.loginfo("[p2p] 等待人手接取（threshold=%.1f N, timeout=%.0fs）...",
-                      self.handover_force_threshold, self.handover_timeout)
+        rospy.loginfo("[p2p] 等待人手接取（threshold=%.1f N, hold=%.2fs, require_hand=%s, timeout=%.0fs）...",
+                      self.handover_force_threshold,
+                      self.release_hold_time,
+                      self.release_requires_stable_hand,
+                      self.handover_timeout)
         t0 = rospy.Time.now().to_sec()
         rate = rospy.Rate(20)
-        CONFIRM_COUNT = 1  # 連續 2 次即觸發
-        confirm = 0
+        force_start_time = None
         while rospy.Time.now().to_sec() - t0 < self.handover_timeout:
             if self._abort_requested:
                 rospy.logwarn("[p2p] handover 被 abort，保持夾持")
                 return False
-            delta = abs(np.linalg.norm(self._wrench_force) - baseline)
-            if delta > self.handover_force_threshold:
-                confirm += 1
-                if confirm >= CONFIRM_COUNT:
-                    rospy.loginfo("[p2p] 偵測到持續拉力 delta=%.2f N", delta)
+            now = rospy.Time.now().to_sec()
+            delta = np.linalg.norm(self._wrench_force) - baseline
+            if delta > self.handover_force_threshold and self._release_hand_gate_ok():
+                if force_start_time is None:
+                    force_start_time = now
+                    rospy.loginfo("[p2p] force 正向增加超過門檻，開始 hold 計時 delta=%.2f N", delta)
+                elif now - force_start_time >= self.release_hold_time:
+                    rospy.loginfo(
+                        "[p2p] 偵測到持續正向拉力 delta=%.2f N，hold=%.2fs",
+                        delta,
+                        now - force_start_time)
                     return True
             else:
-                confirm = 0
+                if delta > self.handover_force_threshold and self.release_requires_stable_hand:
+                    rospy.logwarn_throttle(
+                        2.0,
+                        "[p2p] force 正向增加超過門檻但 hand_state 不穩/不在區內，忽略放手 delta=%.2f N",
+                        delta)
+                force_start_time = None
             rate.sleep()
         rospy.logwarn("[p2p] 交接逾時（%.0fs），保持夾持", self.handover_timeout)
         return False
+
+    def _track_and_wait_for_handover(self, start_pose, handover_orientation=None):
+        self._reload_handover_config_if_needed()
+        if not self.handover_tracking_enabled:
+            rospy.sleep(1.0)
+            baseline = self._measure_wrench_baseline(duration=1.0)
+            return self._wait_for_handover(baseline), start_pose
+
+        rospy.loginfo(
+            "[p2p] 進入 handover tracking：hz=%.1f replan_interval=%.1fs min_delta=%.3fm max_step=%.3fm",
+            self.handover_tracking_hz,
+            self.handover_replan_interval,
+            self.handover_replan_min_delta,
+            self.handover_track_max_step)
+        current_pose = start_pose
+        baseline = self._measure_wrench_baseline(duration=1.0)
+        settle_until = rospy.Time.now().to_sec() + self.handover_tracking_settle_time
+        last_replan_t = 0.0
+        force_start_time = None
+        t0 = rospy.Time.now().to_sec()
+        rate = rospy.Rate(max(0.1, self.handover_tracking_hz))
+
+        while rospy.Time.now().to_sec() - t0 < self.handover_timeout:
+            if self._abort_requested:
+                rospy.logwarn("[p2p] handover tracking 被 abort，保持夾持")
+                return False, current_pose
+
+            now = rospy.Time.now().to_sec()
+            if now >= settle_until:
+                delta = np.linalg.norm(self._wrench_force) - baseline
+                if delta > self.handover_force_threshold and self._release_hand_gate_ok():
+                    if force_start_time is None:
+                        force_start_time = now
+                        rospy.loginfo("[p2p] force 正向增加超過門檻，開始 hold 計時 delta=%.2f N", delta)
+                    elif now - force_start_time >= self.release_hold_time:
+                        rospy.loginfo(
+                            "[p2p] 偵測到持續正向拉力 delta=%.2f N，hold=%.2fs",
+                            delta,
+                            now - force_start_time)
+                        return True, current_pose
+                else:
+                    if delta > self.handover_force_threshold and self.release_requires_stable_hand:
+                        rospy.logwarn_throttle(
+                            2.0,
+                            "[p2p] force 正向增加超過門檻但 hand_state 不穩/不在區內，忽略放手 delta=%.2f N",
+                            delta)
+                    force_start_time = None
+
+            if (self.enable_handover_fine_adjust and
+                    now - last_replan_t >= self.handover_replan_interval):
+                last_replan_t = now
+                hand_state = self._get_recent_hand_state()
+                if self._is_hand_state_stable(hand_state):
+                    next_pose = self.try_fine_adjust_handover_pose(
+                        hand_state,
+                        current_pose=current_pose,
+                        orientation=handover_orientation)
+                    if next_pose is not None:
+                        current_pose = next_pose
+                        rospy.sleep(self.handover_tracking_settle_time)
+                        baseline = self._measure_wrench_baseline(duration=0.5)
+                        settle_until = rospy.Time.now().to_sec() + self.handover_tracking_settle_time
+                        force_start_time = None
+                else:
+                    rospy.loginfo_throttle(2.0, "[p2p] tracking 等待穩定 hand_state...")
+
+            rate.sleep()
+
+        rospy.logwarn("[p2p] handover tracking 逾時（%.0fs），保持夾持", self.handover_timeout)
+        return False, current_pose
 
     def init_gripper(self):
         try:
@@ -764,6 +1559,7 @@ class SemanticGraspController:
             ps_target, final_insert_depth)
         ee_z = grasp_info["ee_z"]
         grasp_xyz = grasp_info["final_grasp_xyz"]
+        self._active_handover_orientation = ps_grasp.pose.orientation
 
         rospy.loginfo("[p2p] grasp_ref_xyz   = (%.3f, %.3f, %.3f)", *grasp_info["grasp_ref_xyz"])
         rospy.loginfo("[p2p] ee_z            = (%.3f, %.3f, %.3f)", *ee_z)
@@ -809,10 +1605,11 @@ class SemanticGraspController:
         if self.g: self.g.move_and_wait_for_pos(180, self.grip_speed, self.grip_force)
         rospy.loginfo("[p2p] 夾爪夾緊")
 
-        try:
-            input("[p2p] 已夾取，按 [Enter] 繼續放置，[n] 取消：")
-        except EOFError:
-            pass
+        if self.pause_after_grasp:
+            try:
+                input("[p2p] 已夾取，按 [Enter] 繼續放置，[n] 取消：")
+            except EOFError:
+                pass
 
         # ── 動作 D：Cartesian 垂直抬升 10cm ─────────────────────────────── #
         rospy.loginfo("[p2p] 垂直抬升 10cm...")
@@ -821,32 +1618,67 @@ class SemanticGraspController:
             ps_grasp.pose.orientation)
         if not self.plan_execute_cartesian_to(lift_pose): return
 
-        # ── 動作 E：解析交接點（固定區內手位穩定取樣）────────────────── #
-        ps_handover, handover_object_xyz, _ = self.resolve_handover_pose(ps_target, ee_z)
-        if ps_handover is None:
-            rospy.logwarn("[p2p] 找不到可用交接手位，保持夾持並中止交接")
+        # ── 動作 E：先移動到交接區入口點，再開始微調/追蹤 ───────────────── #
+        # Old behavior used default_handover_pose.rpy_deg here. Keep grasp
+        # orientation through the whole handover stage unless unavailable.
+        ps_default_handover = self.make_default_handover_pose(
+            orientation=self._active_handover_orientation)
+        ps_handover_entry, handover_entry_object_xyz, used_zone_entry = \
+            self.make_handover_entry_pose(
+                lift_pose,
+                orientation=self._active_handover_orientation)
+        target_label = "handover_zone_entry" if used_zone_entry else "default_handover_pose"
+        rospy.loginfo(
+            "[p2p] 移動至 %s object=(%.3f, %.3f, %.3f), tool0=(%.3f, %.3f, %.3f) ...",
+            target_label,
+            handover_entry_object_xyz[0],
+            handover_entry_object_xyz[1],
+            handover_entry_object_xyz[2],
+            ps_handover_entry.pose.position.x,
+            ps_handover_entry.pose.position.y,
+            ps_handover_entry.pose.position.z)
+        ok, _ = self.joint_plan_execute(ps_handover_entry, target_label)
+        if not ok:
             return
 
-        # ── 動作 E：關節規劃 → 交接點（保持抓取姿態）───────────────────── #
-        rospy.loginfo("[p2p] 移動至交接點 object=%s, tool0=%s ...",
-                      handover_object_xyz.tolist(),
-                      [
-                          ps_handover.pose.position.x,
-                          ps_handover.pose.position.y,
-                          ps_handover.pose.position.z,
-                      ])
-        ok, _ = self.joint_plan_execute(ps_handover, "交接點")
-        if not ok: return
+        # ── 動作 F：到達交接區入口後，可選一次性微調或持續追蹤 ─────────── #
+        active_handover_pose = ps_handover_entry
+        if self.enable_handover_fine_adjust and not self.handover_tracking_enabled:
+            _, hand_state = self._wait_for_stable_hand_sample()
+            if hand_state is None:
+                if self._abort_requested:
+                    rospy.logwarn("[p2p] handover 被 abort，保持夾持")
+                    return
+                rospy.logwarn("[p2p] 沒有穩定 hand_state，維持目前交接等待姿態等待力矩交接")
+            else:
+                adjusted_pose = self.try_fine_adjust_handover_pose(
+                    hand_state,
+                    orientation=self._active_handover_orientation)
+                if adjusted_pose is not None:
+                    active_handover_pose = adjusted_pose
+                    rospy.loginfo("[p2p] 已完成 handover fine adjust")
+                else:
+                    rospy.logwarn("[p2p] fine adjust 不可用，維持目前交接等待姿態等待力矩交接")
+        else:
+            if self.handover_tracking_enabled:
+                rospy.loginfo("[p2p] handover tracking 已啟用，進入等待期間持續低頻微調")
+            else:
+                rospy.loginfo("[p2p] handover fine adjust 已停用，使用目前交接等待姿態")
 
-        # ── 動作 F：等待力矩觸發交接 ────────────────────────────────────── #
-        rospy.loginfo("[p2p] 到達交接點，等待力矩觸發放手...")
-        rospy.sleep(1.0)  # 等手臂震動消散
-        baseline = self._measure_wrench_baseline(duration=1.0)
-        if not self._wait_for_handover(baseline):
+        # ── 動作 G：等待力矩觸發交接；tracking 模式下會持續低頻微調 ─────── #
+        rospy.loginfo(
+            "[p2p] 到達交接等待姿態 tool0=(%.3f, %.3f, %.3f)，等待力矩觸發放手...",
+            active_handover_pose.pose.position.x,
+            active_handover_pose.pose.position.y,
+            active_handover_pose.pose.position.z)
+        ok, active_handover_pose = self._track_and_wait_for_handover(
+            active_handover_pose,
+            handover_orientation=self._active_handover_orientation)
+        if not ok:
             rospy.logwarn("[p2p] 未偵測到有效交接拉力，保持夾持")
             return
 
-        # ── 動作 G：張開夾爪 ────────────────────────────────────────────── #
+        # ── 動作 H：張開夾爪 ────────────────────────────────────────────── #
         if self.g: self.g.move_and_wait_for_pos(0, self.grip_speed, self.grip_force)
         rospy.loginfo("[p2p] 夾爪張開，物體已交接")
 

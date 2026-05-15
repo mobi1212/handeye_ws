@@ -99,6 +99,7 @@ UR3 機械臂從上方接近桌面物件進行抓取，夾爪為平行夾爪。
 【輸出格式】（純 JSON，不含其他文字）
 {
     "object_name": "物件英文名稱",
+    "object_shape": "sphere | box | cylinder | irregular",
     "estimated_com_grid": "估計質心所在格子代號",
     "target_grids": ["網格代號", ...],
     "reasoning": "說明質心估計依據，以及如何根據上述約束做出這個選擇"
@@ -253,10 +254,12 @@ class SemanticBrainNode:
         try:
             data = json.loads(msg.data)
             self.target_object = data.get("object_name", "unknown")
+            self.target_mode = data.get("mode", "full")
         except json.JSONDecodeError:
             self.target_object = msg.data
+            self.target_mode = "full"
 
-        rospy.loginfo(f"Received trigger, target: {self.target_object}")
+        rospy.loginfo(f"Received trigger, target: {self.target_object}, mode: {self.target_mode}")
         self.need_process = True
 
     def run(self):
@@ -265,7 +268,7 @@ class SemanticBrainNode:
             if self.need_process and self.latest_image is not None:
                 self.need_process = False
                 self.is_processing = True
-                self.process(self.latest_image, self.target_object)
+                self.process(self.latest_image, self.target_object, self.target_mode)
                 self.is_processing = False
             rate.sleep()
 
@@ -275,7 +278,7 @@ class SemanticBrainNode:
         if self.session_log_dir:
             cv2.imwrite(os.path.join(self.session_log_dir, filename), img_bgr)
 
-    def process(self, img_msg, object_name):
+    def process(self, img_msg, object_name, mode="full"):
         rospy.loginfo(f"[1/5] OWL-v2 detecting '{object_name}'...")
         try:
             import datetime
@@ -319,6 +322,15 @@ class SemanticBrainNode:
             x_max = int(box['xmax'])
             y_max = int(box['ymax'])
             rospy.loginfo(f"   Detected '{object_name}', confidence: {best_pred['score']:.2f}")
+            if mode == "owl_only":
+                self.done_pub.publish(json.dumps({
+                    "status": "done",
+                    "mode": "owl_only",
+                    "object_name": object_name,
+                    "bbox": [x_min, y_min, x_max, y_max],
+                    "owl_score": float(best_pred['score']),
+                }))
+                return
 
             # --- SAM v1 分割（提前到 Gemini 之前）---
             rospy.loginfo("[2/5] SAM segmentation...")
@@ -463,6 +475,7 @@ class SemanticBrainNode:
                 final_mask[gy1:gy2, gx1:gx2] |= global_mask[gy1:gy2, gx1:gx2]
 
             self._log_save("target_mask.png", (final_mask * 255).astype(np.uint8))
+            mask_path = os.path.join(self.save_dir, "target_mask.png")
 
             # 同時存一張彩色視覺化：在原圖上疊加最終遮罩
             overlay = cv2.cvtColor(img_np, cv2.COLOR_RGB2BGR).copy()
@@ -488,7 +501,10 @@ class SemanticBrainNode:
             self.done_pub.publish(json.dumps({
                 "status": "done",
                 "object_name": object_name,
+                "bbox": [x_min, y_min, x_max, y_max],
+                "mask_path": mask_path,
                 "object_shape": object_shape,
+                "estimated_com_grid": com_grid,
                 "target_grids": target_grids,
                 "reasoning": vlm_result.get('reasoning', '')
             }))

@@ -477,7 +477,7 @@ class VLMServer:
         self.log_info(f"   Gemini 成功完成 | model={model_used} | key={key_used}")
         return json.loads(clean_json, strict=False), {"model": model_used, "key_index": key_used}
 
-    def run_vlm_pipeline(self, color_bgr, object_name, timer):
+    def run_vlm_pipeline(self, color_bgr, object_name, timer, initial_bbox=None):
         session_dir = self.make_session_dir(object_name)
         color_rgb = cv2.cvtColor(color_bgr, cv2.COLOR_BGR2RGB)
         img_pil = PILImage.fromarray(color_rgb)
@@ -485,22 +485,32 @@ class VLMServer:
         self.save_image(session_dir, "original_rgb.png", color_bgr)
 
         self.log_info(f"   Log dir: {session_dir}")
-        self.log_stage(1, 6, f"OWL-v2 偵測目標 '{object_name}'")
-        timer.start("owl")
-        preds = self.detector(img_pil, candidate_labels=[object_name])
-        owl_elapsed = timer.stop("owl", "OWL-v2")
-        if not preds:
-            raise RuntimeError(f"Object '{object_name}' not found")
-        best_pred = max(preds, key=lambda x: x["score"])
-        box = best_pred["box"]
-        x_min = int(box["xmin"])
-        y_min = int(box["ymin"])
-        x_max = int(box["xmax"])
-        y_max = int(box["ymax"])
-        bbox = [x_min, y_min, x_max, y_max]
-        self.log_info(f"   偵測成功，信心分數: {best_pred['score']:.3f}")
-        self.log_info(f"   bbox: {bbox}")
-        self.log_timing("OWL-v2", owl_elapsed)
+        if initial_bbox is None:
+            self.log_stage(1, 6, f"OWL-v2 偵測目標 '{object_name}'")
+            timer.start("owl")
+            preds = self.detector(img_pil, candidate_labels=[object_name])
+            owl_elapsed = timer.stop("owl", "OWL-v2")
+            if not preds:
+                raise RuntimeError(f"Object '{object_name}' not found")
+            best_pred = max(preds, key=lambda x: x["score"])
+            box = best_pred["box"]
+            x_min = int(box["xmin"])
+            y_min = int(box["ymin"])
+            x_max = int(box["xmax"])
+            y_max = int(box["ymax"])
+            bbox = [x_min, y_min, x_max, y_max]
+            self.log_info(f"   偵測成功，信心分數: {best_pred['score']:.3f}")
+            self.log_info(f"   bbox: {bbox}")
+            self.log_timing("OWL-v2", owl_elapsed)
+        else:
+            self.log_stage(1, 6, "使用本地 OWL bbox，跳過遠端 OWL-v2")
+            x_min, y_min, x_max, y_max = [int(v) for v in initial_bbox]
+            x_min = max(0, min(w - 1, x_min))
+            y_min = max(0, min(h - 1, y_min))
+            x_max = max(x_min + 1, min(w, x_max))
+            y_max = max(y_min + 1, min(h, y_max))
+            bbox = [x_min, y_min, x_max, y_max]
+            self.log_info(f"   local bbox: {bbox}")
 
         self.log_stage(2, 6, "SAM 分割目標")
         timer.start("sam")
@@ -623,6 +633,11 @@ class VLMServer:
         }
 
     def decode_color(self, payload):
+        if "color_png" in payload:
+            color_bgr = cv2.imdecode(payload["color_png"], cv2.IMREAD_COLOR)
+            if color_bgr is None:
+                raise RuntimeError("PNG decode failed")
+            return color_bgr
         if "color_jpg" in payload:
             color_bgr = cv2.imdecode(payload["color_jpg"], cv2.IMREAD_COLOR)
             if color_bgr is None:
@@ -655,42 +670,9 @@ class VLMServer:
         points = np.stack([points_x, points_y, points_z], axis=-1)[point_mask].astype(np.float32)
         colors_mask = colors[point_mask].astype(np.float32)
 
+        # Temporarily disable ROI densify so the preview and AnyGrasp input use
+        # only raw valid depth samples during point-cloud debugging.
         densify_region = None
-        if mask_bool is not None and np.any(mask_bool):
-            ys, xs = np.where(mask_bool)
-            densify_region = [int(xs.min()), int(ys.min()), int(xs.max()) + 1, int(ys.max()) + 1]
-        elif bbox is not None:
-            densify_region = bbox
-
-        if densify_region is not None:
-            bx1, by1, bx2, by2 = densify_region
-            bx1 = max(0, bx1)
-            by1 = max(0, by1)
-            bx2 = min(w, bx2)
-            by2 = min(h, by2)
-            depth_roi = depths[by1:by2, bx1:bx2].astype(np.float32)
-            color_roi = colors[by1:by2, bx1:bx2]
-            roi_h, roi_w = depth_roi.shape
-            upsample = 2
-            depth_up = cv2.resize(depth_roi, (roi_w * upsample, roi_h * upsample), interpolation=cv2.INTER_LINEAR)
-            color_up = cv2.resize(color_roi, (roi_w * upsample, roi_h * upsample), interpolation=cv2.INTER_LINEAR)
-            up_h, up_w = depth_up.shape
-            u_grid, v_grid = np.meshgrid(np.arange(up_w), np.arange(up_h))
-            u_orig = bx1 + u_grid / upsample
-            v_orig = by1 + v_grid / upsample
-            z_up = depth_up / 1000.0
-            x_up = (u_orig - cx) / fx * z_up
-            y_up = (v_orig - cy) / fy * z_up
-            valid_up = (z_up > 0.1) & (z_up < 1.5)
-            if mask_bool is not None:
-                mask_roi = mask_bool[by1:by2, bx1:bx2].astype(np.uint8) * 255
-                mask_up = cv2.resize(mask_roi, (roi_w * upsample, roi_h * upsample), interpolation=cv2.INTER_NEAREST) > 127
-                valid_up &= mask_up
-            extra_points = np.stack([x_up, y_up, z_up], axis=-1)[valid_up].astype(np.float32)
-            extra_colors = color_up[valid_up].astype(np.float32)
-            if len(extra_points) > 0:
-                points = np.vstack([points, extra_points])
-                colors_mask = np.vstack([colors_mask, extra_colors])
         return points, colors_mask, {
             "base_points": int(np.count_nonzero(point_mask)),
             "final_points": int(len(points)),
@@ -826,7 +808,9 @@ class VLMServer:
 
         bbox = payload.get("bbox")
         mask_bool = decode_mask(payload.get("mask"), depths.shape)
-        svd_mask_bool = decode_mask(payload.get("svd_mask"), depths.shape)
+        # Temporarily disable SVD-based depth fill so preview and grasp input stay
+        # closer to the raw aligned depth image during debugging.
+        svd_mask_bool = None
         object_shape = payload.get("object_shape", "box")
         target_grids = payload.get("target_grids", [])
         reasoning = payload.get("reasoning", "")
@@ -846,23 +830,48 @@ class VLMServer:
             reasoning = vlm_meta["reasoning"]
             estimated_com_grid = vlm_meta["estimated_com_grid"]
             session_dir = vlm_meta["session_dir"]
-            timer.start("svd")
-            depths = apply_svd_fill(depths, vlm_meta["global_mask"], fx, fy, cx, cy)
-            svd_elapsed = timer.stop("svd", "SVD 補洞")
-            self.log_info("   已完成目標區域 SVD 深度補洞")
-            self.log_timing("SVD 補洞", svd_elapsed)
+            # timer.start("svd")
+            # depths = apply_svd_fill(depths, vlm_meta["global_mask"], fx, fy, cx, cy)
+            # svd_elapsed = timer.stop("svd", "SVD 補洞")
+            # self.log_info("   已完成目標區域 SVD 深度補洞")
+            # self.log_timing("SVD 補洞", svd_elapsed)
+            self.log_info("   已停用目標區域 SVD 深度補洞，使用原始 aligned depth")
             use_mask_for_points = False
-            svd_mask_bool = vlm_meta["global_mask"]
+            # svd_mask_bool = vlm_meta["global_mask"]
+        elif mode == "bbox_vlm":
+            object_name = payload.get("object_name")
+            if not object_name:
+                raise RuntimeError("mode=bbox_vlm requires object_name")
+            if bbox is None:
+                raise RuntimeError("mode=bbox_vlm requires bbox")
+            self.log_info("   使用 bbox_vlm 模式，跳過遠端 OWL，從本地 bbox 開始跑 SAM/Gemini")
+            vlm_meta = self.run_vlm_pipeline(color_bgr, object_name, timer, initial_bbox=bbox)
+            bbox = vlm_meta["bbox"]
+            mask_bool = vlm_meta["final_mask"]
+            object_shape = vlm_meta["object_shape"]
+            target_grids = vlm_meta["target_grids"]
+            reasoning = vlm_meta["reasoning"]
+            estimated_com_grid = vlm_meta["estimated_com_grid"]
+            session_dir = vlm_meta["session_dir"]
+            # timer.start("svd")
+            # depths = apply_svd_fill(depths, vlm_meta["global_mask"], fx, fy, cx, cy)
+            # svd_elapsed = timer.stop("svd", "SVD 補洞")
+            # self.log_info("   已完成目標區域 SVD 深度補洞")
+            # self.log_timing("SVD 補洞", svd_elapsed)
+            self.log_info("   已停用目標區域 SVD 深度補洞，使用原始 aligned depth")
+            use_mask_for_points = False
+            # svd_mask_bool = vlm_meta["global_mask"]
         elif mode == "reuse_vlm":
             if bbox is None or mask_bool is None:
                 raise RuntimeError("mode=reuse_vlm requires bbox and mask")
             self.log_info("   使用 reuse_vlm 模式，沿用既有 VLM 結果，只重算 AnyGrasp")
-            timer.start("svd")
-            fill_mask = svd_mask_bool if svd_mask_bool is not None else mask_bool
-            depths = apply_svd_fill(depths, fill_mask.astype(np.float32), fx, fy, cx, cy)
-            svd_elapsed = timer.stop("svd", "SVD 補洞")
-            self.log_info("   已使用 cached VLM mask 完成 SVD 深度補洞")
-            self.log_timing("SVD 補洞", svd_elapsed)
+            # timer.start("svd")
+            # fill_mask = svd_mask_bool if svd_mask_bool is not None else mask_bool
+            # depths = apply_svd_fill(depths, fill_mask.astype(np.float32), fx, fy, cx, cy)
+            # svd_elapsed = timer.stop("svd", "SVD 補洞")
+            # self.log_info("   已使用 cached VLM mask 完成 SVD 深度補洞")
+            # self.log_timing("SVD 補洞", svd_elapsed)
+            self.log_info("   已停用 cached VLM mask 的 SVD 深度補洞，使用原始 aligned depth")
             use_mask_for_points = False
         elif mode == "roi":
             if bbox is None:
@@ -871,11 +880,12 @@ class VLMServer:
             use_mask_for_points = False
         else:
             if mask_bool is not None:
-                timer.start("svd")
-                depths = apply_svd_fill(depths, mask_bool.astype(np.float32), fx, fy, cx, cy)
-                svd_elapsed = timer.stop("svd", "SVD 補洞")
-                self.log_info("   legacy 模式帶有 mask，已完成 SVD 深度補洞")
-                self.log_timing("SVD 補洞", svd_elapsed)
+                # timer.start("svd")
+                # depths = apply_svd_fill(depths, mask_bool.astype(np.float32), fx, fy, cx, cy)
+                # svd_elapsed = timer.stop("svd", "SVD 補洞")
+                # self.log_info("   legacy 模式帶有 mask，已完成 SVD 深度補洞")
+                # self.log_timing("SVD 補洞", svd_elapsed)
+                self.log_info("   已停用 legacy 模式的 SVD 深度補洞，使用原始 aligned depth")
 
         result, cloud, gg = self.infer_anygrasp(
             color_bgr, depths, bbox, mask_bool, object_shape, fx, fy, cx, cy,

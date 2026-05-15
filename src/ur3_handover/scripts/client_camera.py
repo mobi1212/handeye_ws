@@ -34,8 +34,8 @@ class AnyGraspROSClient:
         self.use_moveit = bool(rospy.get_param('~use_moveit', False))
 
         # --- 參數設定 ---
-        # self.server_addr = "tcp://140.124.181.184:5555"
-        self.server_addr = "tcp://0.tcp.jp.ngrok.io:11541" # ⚠️ 請更新 Ngrok 網址
+        self.server_addr = "tcp://140.124.181.184:5555"
+        # self.server_addr = "tcp://0.tcp.jp.ngrok.io:16711" # ⚠️ 請更新 Ngrok 網址
 
         # --- 1. 初始化 ZMQ ---
         self.context = zmq.Context()
@@ -49,6 +49,8 @@ class AnyGraspROSClient:
         # --- 2. ROS 發佈與訂閱 ---
         self.pose_pub = rospy.Publisher('/anygrasp/target_pose', PoseStamped, queue_size=1)
         self.grasp_pub = rospy.Publisher('/anygrasp/target_grasp', String, queue_size=1)
+        self.brain_trigger_pub = rospy.Publisher('/system/trigger_llm', String, queue_size=1)
+        self.brain_done_sub = rospy.Subscriber('/system/llm_done', String, self.brain_done_callback, queue_size=1)
         self.color_sub = rospy.Subscriber("/camera/color/image_raw", Image, self.color_callback)
         self.depth_sub = rospy.Subscriber("/camera/aligned_depth_to_color/image_raw", Image, self.depth_callback)
 
@@ -61,6 +63,8 @@ class AnyGraspROSClient:
         self.vlm_target = None
         self.last_vlm_target = None   # 上一次輸入的物件名稱
         self.last_vlm_result = None   # 上一次完整 VLM 結果，供 [s] 只重算 AnyGrasp
+        self.local_brain_result = None
+        self.brain_done_event = threading.Event()
 
         # --- 相機內參 ---
         self.fx = None
@@ -77,13 +81,14 @@ class AnyGraspROSClient:
 
         if MOVEIT_AVAILABLE and self.use_moveit:
             self.scene = moveit_commander.PlanningSceneInterface()
-            self.add_virtual_table()
+            print("ℹ️  虛擬桌面防護已改由 semantic_grasp_controller.py 建立。")
         elif MOVEIT_AVAILABLE:
             print("ℹ️  已跳過 MoveIt 初始化（~use_moveit:=false），可直接做無手臂測試。")
 
         print("✅ ROS 節點已啟動，等待影像輸入...")
         print("-" * 50)
         print("👉 [v] : VLM 模式（直接送目標名稱到遠端 server）")
+        print("👉 [b] : 本地 OWL 模式（本地找 bbox，遠端跑 SAM/Gemini/AnyGrasp）")
         print("👉 [r] : 手動框選物體")
         print("👉 [s] : 重新發送目前目標給 AnyGrasp（重算抓取姿態）")
         print("👉 [c] : 清除 / 重置")
@@ -114,7 +119,19 @@ class AnyGraspROSClient:
         except Exception as e:
             print(f"depth_callback error: {e}")
 
+    def brain_done_callback(self, msg):
+        try:
+            payload = json.loads(msg.data)
+        except json.JSONDecodeError:
+            print(f"brain_done_callback JSON error: {msg.data}")
+            return
+        self.local_brain_result = payload
+        self.brain_done_event.set()
+
     def add_virtual_table(self):
+        # Compatibility stub. The planning-scene safety table now lives in
+        # semantic_grasp_controller.py so it is present even when this client
+        # is not running.
         rospy.loginfo("⏳ 正在建立虛擬桌面安全防線...")
         rospy.sleep(2)
         table_pose = PoseStamped()
@@ -241,6 +258,26 @@ class AnyGraspROSClient:
                     self.ar_overlay_img = None
                     print(f"⚡ 已鎖定 VLM 目標 '{prompt}'，準備直接送往遠端 server...")
 
+            # [b] 本地 OWL 模式：本地只找 bbox，遠端跑 SAM/Gemini/AnyGrasp
+            if key & 0xFF == ord('b'):
+                if self.sending:
+                    print("⚠️ 上一次發送尚未完成，請稍候")
+                elif self.fx is None or self.cv_depth is None:
+                    print("⚠️ 相機資料尚未就緒")
+                else:
+                    hint = f"（上次：{self.last_vlm_target}，直接 Enter 沿用）" if self.last_vlm_target else "（英文，例如：banana）"
+                    prompt = input(f"\n🧠 請輸入本地 brain 目標物件 {hint}：").strip()
+                    if not prompt and self.last_vlm_target:
+                        prompt = self.last_vlm_target
+                    if prompt:
+                        self.last_vlm_target = prompt
+                        self.vlm_target = None
+                        self.manual_bbox = None
+                        self.send_done = False
+                        self.send_count = 0
+                        self.ar_overlay_img = None
+                        self._trigger_local_brain(prompt)
+
             # [r] 手動框選
             if key & 0xFF == ord('r'):
                 print("\n🖱️ 請在彈出的視窗中框選物體，完成按 [Enter]，取消按 [c]")
@@ -255,20 +292,17 @@ class AnyGraspROSClient:
                     self.ar_overlay_img = None
                     print(f"✅ 已鎖定手動範圍: {self.manual_bbox}，自動發送中...")
 
-            # [s] 重新發送
+            # [s] 使用上一筆語意資料，讓遠端 AnyGrasp 重生姿態
             if key & 0xFF == ord('s'):
                 if self.sending:
                     print("⚠️ 上一次發送尚未完成，請稍候")
                 elif self.fx is None or self.cv_depth is None:
                     print("⚠️ 相機資料尚未就緒")
-                elif self.vlm_target and self.last_vlm_result and self.last_vlm_result.get("object_name") == self.vlm_target:
-                    print(f"🔄 沿用上一次 VLM 結果，對 [{cls_name}] 只重算 AnyGrasp 姿態...")
+                elif self.last_vlm_result:
+                    print("🔄 沿用上一筆語意結果，讓遠端 AnyGrasp 重生姿態...")
                     self._trigger_reuse_vlm()
-                elif best_bbox is not None:
-                    print(f"🔄 重新發送 [{cls_name}] 給 AnyGrasp 重算姿態...")
-                    self._trigger_send(current_mode, best_mask, best_bbox, cls_name)
                 else:
-                    print("⚠️ 目前沒有可重送的目標，請先用 [v] 或 [r] 選取")
+                    print("⚠️ 目前沒有可重送的語意結果，請先用 [b] 或 [v] 產生一筆")
 
             # [c] 清除 / 重置
             if key & 0xFF == ord('c'):
@@ -309,6 +343,58 @@ class AnyGraspROSClient:
             args=(color_snap, depth_snap, cached),
             daemon=True
         ).start()
+
+    def _trigger_local_brain(self, object_name):
+        """觸發本地 brain_node 只跑 OWL，使用 bbox 交給遠端完成後段流程"""
+        color_snap = self.cv_color.copy()
+        depth_snap = self.cv_depth.copy()
+        self.sending = True
+        threading.Thread(
+            target=self._local_brain_worker,
+            args=(object_name, color_snap, depth_snap),
+            daemon=True
+        ).start()
+
+    def _local_brain_worker(self, object_name, color, depth_raw):
+        try:
+            print(f"🧠 觸發本地 brain_node：'{object_name}'")
+            self.local_brain_result = None
+            self.brain_done_event.clear()
+            self.brain_trigger_pub.publish(json.dumps({
+                "object_name": object_name,
+                "mode": "owl_only",
+            }))
+            if not self.brain_done_event.wait(timeout=180.0):
+                print("⏰ 等待本地 brain_node 逾時")
+                return
+
+            result = self.local_brain_result or {}
+            if result.get("status") != "done":
+                print(f"❌ 本地 brain_node 失敗: {result.get('reason', result)}")
+                return
+
+            bbox = result.get("bbox")
+            if bbox is None:
+                print("❌ 本地 brain 結果缺少 bbox")
+                return
+
+            cached = {
+                "object_name": result.get("object_name", object_name),
+                "bbox": bbox,
+            }
+            print("✅ 本地 OWL 完成，送遠端 bbox_vlm")
+            self.process_anygrasp(
+                color,
+                depth_raw,
+                cached["bbox"],
+                cached["object_name"],
+                None,
+                mode="bbox_vlm",
+            )
+        finally:
+            self.sending = False
+            self.send_done = True
+            self.send_count += 1
 
     def _send_worker(self, mode, color, depth_raw, best_mask, bbox, name):
         """背景執行緒：依模式發送到遠端 server"""
@@ -353,11 +439,14 @@ class AnyGraspROSClient:
     ):
         print(f"\n📤 正在發送目標 [{name}] 至 server（mode={mode}）...")
         start_t = time.time()
-        _, encoded = cv2.imencode('.jpg', color, [int(cv2.IMWRITE_JPEG_QUALITY), 50])
+        ok, encoded = cv2.imencode('.png', color)
+        if not ok:
+            print("❌ PNG 編碼失敗，取消本次發送")
+            return
         payload = {
             'mode': mode,
             'object_name': name,
-            'color_jpg': encoded,
+            'color_png': encoded,
             'depth': depth,
             'intrinsics': {'fx': self.fx, 'fy': self.fy, 'cx': self.cx, 'cy': self.cy}
         }
@@ -413,7 +502,7 @@ class AnyGraspROSClient:
                 print(f"   target_grids: {result.get('target_grids')}")
             if result.get('object_shape'):
                 print(f"   object_shape: {result.get('object_shape')}")
-            if result.get('mode') == 'vlm':
+            if result.get('mask') is not None:
                 cached_mask = None
                 cached_svd_mask = None
                 if result.get('mask') is not None:
@@ -434,7 +523,7 @@ class AnyGraspROSClient:
                     "mask": cached_mask,
                     "svd_mask": cached_svd_mask if cached_svd_mask is not None else cached_mask,
                 }
-                print("💾 已快取本次 VLM 結果，之後可按 [s] 只重算 AnyGrasp。")
+                print("💾 已快取本次語意結果，之後可按 [s] 只重算 AnyGrasp。")
             tvec = np.array(result['translation'])
             rot_mat = np.array(result['rotation'])
             stamp = rospy.Time.now()

@@ -8,6 +8,7 @@ compact JSON hand state for the controller to consume during handover.
 """
 
 import json
+import math
 import os
 from collections import deque
 
@@ -114,6 +115,11 @@ class HandoverPerceptionNode:
             ),
             dtype=float,
         )
+        self.zone_center = (self.zone_min + self.zone_max) / 2.0
+        self.zone_half_extents = (self.zone_max - self.zone_min) / 2.0
+        self.handover_zone_yaw_deg = float(self._get_param(
+            "~handover_zone_yaw_deg", "/semantic_handover/handover_zone_yaw_deg", 0.0))
+        self._update_zone_rotation()
         self.handover_zone_visible = bool(self._get_param(
             "~handover_zone_visible", "/semantic_handover/handover_zone_visible", True))
         self.handover_zone_color_rgba = np.array(
@@ -124,6 +130,12 @@ class HandoverPerceptionNode:
             ),
             dtype=float,
         )
+        self.safety_marker_enabled = bool(self._get_param(
+            "~safety_marker_enabled", "/semantic_handover/safety_marker_enabled", True))
+        self.safety_marker_alpha = float(self._get_param(
+            "~safety_marker_alpha", "/semantic_handover/safety_marker_alpha", 0.35))
+        self.handover_keepout_radius = float(self._get_param(
+            "~handover_keepout_radius", "/semantic_handover/handover_keepout_radius", 0.15))
         self.swap_handedness_labels = bool(self._get_param(
             "~swap_handedness_labels", "/semantic_handover/swap_handedness_labels", True))
         self.right_hand_normal_sign = float(self._get_param(
@@ -201,6 +213,21 @@ class HandoverPerceptionNode:
         except Exception:
             pass
 
+    def _update_zone_rotation(self):
+        yaw = math.radians(float(self.handover_zone_yaw_deg))
+        c = math.cos(yaw)
+        s = math.sin(yaw)
+        self.zone_rot = np.array([
+            [c, -s, 0.0],
+            [s, c, 0.0],
+            [0.0, 0.0, 1.0],
+        ], dtype=float)
+        self.zone_rot_inv = self.zone_rot.T
+
+    def _is_point_in_handover_zone(self, point_base):
+        local = self.zone_rot_inv.dot(np.array(point_base, dtype=float) - self.zone_center)
+        return bool(np.all(np.abs(local) <= self.zone_half_extents + 1e-9))
+
     def _load_handover_config(self):
         if not self.handover_config_path or not os.path.exists(self.handover_config_path):
             return None
@@ -231,11 +258,15 @@ class HandoverPerceptionNode:
         half_extents = np.array(cfg.get("handover_zone_half_extents_xyz", [0.10, 0.10, 0.08]), dtype=float)
         zone_min = np.array(cfg.get("handover_zone_min_xyz", (center - half_extents).tolist()), dtype=float)
         zone_max = np.array(cfg.get("handover_zone_max_xyz", (center + half_extents).tolist()), dtype=float)
+        zone_yaw_deg = float(cfg.get("handover_zone_yaw_deg", self.handover_zone_yaw_deg))
         zone_visible = bool(cfg.get("handover_zone_visible", self.handover_zone_visible))
         zone_color_rgba = np.array(
             cfg.get("handover_zone_color_rgba", self.handover_zone_color_rgba.tolist()),
             dtype=float,
         )
+        safety_marker_enabled = bool(cfg.get("safety_marker_enabled", self.safety_marker_enabled))
+        safety_marker_alpha = float(cfg.get("safety_marker_alpha", self.safety_marker_alpha))
+        handover_keepout_radius = float(cfg.get("handover_keepout_radius", self.handover_keepout_radius))
         swap_handedness_labels = bool(
             cfg.get("swap_handedness_labels", self.swap_handedness_labels))
         right_hand_normal_sign = float(
@@ -249,8 +280,15 @@ class HandoverPerceptionNode:
 
         self.zone_min = zone_min
         self.zone_max = zone_max
+        self.zone_center = (self.zone_min + self.zone_max) / 2.0
+        self.zone_half_extents = (self.zone_max - self.zone_min) / 2.0
+        self.handover_zone_yaw_deg = zone_yaw_deg
+        self._update_zone_rotation()
         self.handover_zone_visible = zone_visible
         self.handover_zone_color_rgba = zone_color_rgba
+        self.safety_marker_enabled = safety_marker_enabled
+        self.safety_marker_alpha = float(np.clip(safety_marker_alpha, 0.0, 1.0))
+        self.handover_keepout_radius = handover_keepout_radius
         self.swap_handedness_labels = swap_handedness_labels
         self.right_hand_normal_sign = right_hand_normal_sign
         self.left_hand_normal_sign = left_hand_normal_sign
@@ -258,11 +296,15 @@ class HandoverPerceptionNode:
         self.palm_normal_ema_alpha = float(np.clip(palm_normal_ema_alpha, 0.0, 1.0))
         self._handover_config_mtime = mtime
         rospy.loginfo(
-            "[handover] 已重載 handover config: zone min=%s max=%s visible=%s color=%s swap_handedness=%s signs=(R:%s,L:%s) debounce=%d ema=%.2f",
-            self.zone_min.tolist(),
-            self.zone_max.tolist(),
+            "[handover] 已重載 handover config: zone center=%s half=%s yaw=%.1fdeg visible=%s color=%s safety=%s alpha=%.2f keepout=%.3f swap_handedness=%s signs=(R:%s,L:%s) debounce=%d ema=%.2f",
+            self.zone_center.tolist(),
+            self.zone_half_extents.tolist(),
+            self.handover_zone_yaw_deg,
             self.handover_zone_visible,
             self.handover_zone_color_rgba.tolist(),
+            self.safety_marker_enabled,
+            self.safety_marker_alpha,
+            self.handover_keepout_radius,
             self.swap_handedness_labels,
             self.right_hand_normal_sign,
             self.left_hand_normal_sign,
@@ -400,7 +442,7 @@ class HandoverPerceptionNode:
         handedness = self._stabilize_handedness(self._normalize_handedness(raw_handedness))
         palm_normal = self._compute_palm_normal(point_base, landmark_points_base, handedness)
 
-        in_zone = bool(np.all(point_base >= self.zone_min) and np.all(point_base <= self.zone_max))
+        in_zone = self._is_point_in_handover_zone(point_base)
         if in_zone:
             self.palm_history.append(point_base)
             stability = self._compute_stability()
@@ -607,6 +649,14 @@ class HandoverPerceptionNode:
         palm_center = state.get("palm_center_3d")
         if isinstance(palm_center, (list, tuple)) and len(palm_center) == 3:
             markers.append(self._make_palm_marker(stamp, palm_center, state))
+            if self.safety_marker_enabled:
+                markers.append(self._make_hand_keepout_marker(
+                    stamp,
+                    palm_center,
+                    self.handover_keepout_radius,
+                    10,
+                    "handover_keepout",
+                    [1.0, 0.25, 0.1, self.safety_marker_alpha]))
             palm_normal = state.get("palm_normal_3d")
             if isinstance(palm_normal, (list, tuple)) and len(palm_normal) == 3:
                 markers.append(self._make_palm_normal_marker(stamp, palm_center, palm_normal, state))
@@ -631,11 +681,12 @@ class HandoverPerceptionNode:
 
     def _make_zone_marker(self, stamp):
         marker = self._marker_template(stamp, 1, "handover_zone", Marker.CUBE)
-        center = (self.zone_min + self.zone_max) / 2.0
-        size = self.zone_max - self.zone_min
-        marker.pose.position.x = float(center[0])
-        marker.pose.position.y = float(center[1])
-        marker.pose.position.z = float(center[2])
+        marker.pose.position.x = float(self.zone_center[0])
+        marker.pose.position.y = float(self.zone_center[1])
+        marker.pose.position.z = float(self.zone_center[2])
+        marker.pose.orientation.z = math.sin(math.radians(self.handover_zone_yaw_deg) * 0.5)
+        marker.pose.orientation.w = math.cos(math.radians(self.handover_zone_yaw_deg) * 0.5)
+        size = self.zone_half_extents * 2.0
         marker.scale.x = float(size[0])
         marker.scale.y = float(size[1])
         marker.scale.z = float(size[2])
@@ -646,6 +697,21 @@ class HandoverPerceptionNode:
         marker.color.g = float(np.clip(color[1], 0.0, 1.0))
         marker.color.b = float(np.clip(color[2], 0.0, 1.0))
         marker.color.a = float(np.clip(color[3], 0.0, 1.0))
+        return marker
+
+    def _make_hand_keepout_marker(self, stamp, palm_center, radius, marker_id, ns, color_rgba):
+        marker = self._marker_template(stamp, marker_id, ns, Marker.SPHERE)
+        marker.pose.position.x = float(palm_center[0])
+        marker.pose.position.y = float(palm_center[1])
+        marker.pose.position.z = float(palm_center[2])
+        diameter = max(float(radius) * 2.0, 0.001)
+        marker.scale.x = diameter
+        marker.scale.y = diameter
+        marker.scale.z = diameter
+        marker.color.r = float(color_rgba[0])
+        marker.color.g = float(color_rgba[1])
+        marker.color.b = float(color_rgba[2])
+        marker.color.a = float(color_rgba[3])
         return marker
 
     def _make_palm_marker(self, stamp, palm_center, state):
@@ -754,9 +820,8 @@ class HandoverPerceptionNode:
 
     def _make_status_text_marker(self, stamp, state):
         marker = self._marker_template(stamp, 5, "handover_status", Marker.TEXT_VIEW_FACING)
-        zone_center = (self.zone_min + self.zone_max) / 2.0
-        marker.pose.position.x = float(zone_center[0])
-        marker.pose.position.y = float(zone_center[1])
+        marker.pose.position.x = float(self.zone_center[0])
+        marker.pose.position.y = float(self.zone_center[1])
         marker.pose.position.z = float(self.zone_max[2] + 0.08)
         marker.scale.z = 0.035
         marker.color.r = 1.0
