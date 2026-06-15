@@ -436,11 +436,17 @@ class SemanticGraspController:
             data = json.loads(msg.data)
             pts = np.array(data["points"], dtype=float)
             if len(pts) >= 10:
-                self._latest_object_points_raw = {
+                entry = {
                     "frame_id": data.get("frame_id", "camera_color_optical_frame"),
                     "stamp": float(data.get("stamp", 0.0)),
                     "points": pts,
+                    "grip_end_3d": None,
                 }
+                if data.get("grip_end_3d") is not None:
+                    entry["grip_end_3d"] = np.array(data["grip_end_3d"], dtype=float)
+                    rospy.loginfo("[pca] 收到握持端 3D (camera): (%.3f, %.3f, %.3f)",
+                                  *entry["grip_end_3d"])
+                self._latest_object_points_raw = entry
         except Exception as e:
             rospy.logwarn("[pca] object_points 解析失敗: %s", e)
 
@@ -459,12 +465,14 @@ class SemanticGraspController:
             rospy.logwarn("[pca] TF 轉換失敗: %s", e)
             return None
 
-    def _calculate_pca_rotation_deg(self, object_points_base, object_pos, target_xyz):
+    def _calculate_pca_rotation_deg(self, object_points_base, object_pos, target_xyz,
+                                    grip_end_3d_base=None):
         """
-        PCA 計算需要繞世界 Z 軸旋轉幾度，使物件長軸/最細面朝向 target_xyz。
-        object_points_base: N×3 base_link 座標
-        object_pos: 物件中心 (base_link)
-        target_xyz: 旋轉目標方向終點 (base_link)
+        PCA 計算需要繞世界 Z 軸旋轉幾度，使握持端朝向 target_xyz。
+        object_points_base : N×3 base_link 座標
+        object_pos         : 物件中心 (base_link)
+        target_xyz         : 旋轉目標方向終點 (base_link)，通常為交接區中心
+        grip_end_3d_base   : server 提供的握持端 3D 座標 (base_link)，可為 None
         回傳旋轉角度 (度)，正值=逆時針。
         """
         if object_points_base is None or len(object_points_base) < 10:
@@ -484,8 +492,17 @@ class SemanticGraspController:
         eigenvalues, eigenvectors = np.linalg.eigh(cov)
 
         if self.pca_strategy == "functional_end":
-            # 主軸（最長方向）朝向目標
-            current_dir = eigenvectors[:, np.argmax(eigenvalues)].copy()
+            principal_axis = eigenvectors[:, np.argmax(eigenvalues)].copy()
+            if grip_end_3d_base is not None:
+                # server 已知道哪端是握持端：讓主軸指向握持端那側
+                centroid_to_grip = np.array(grip_end_3d_base, dtype=float) - centroid
+                if np.dot(centroid_to_grip, principal_axis) < 0:
+                    principal_axis = -principal_axis
+                rospy.loginfo("[pca] 使用 server grip_end 確認握持端方向")
+            else:
+                # 無 server 資訊：退回幾何估算（主軸對齊目標方向）
+                rospy.logwarn("[pca] functional_end 策略無 grip_end_3d，改用幾何估算")
+            current_dir = principal_axis
         else:  # geometric：找夾爪握得住的最細面法向量
             gripper_max_width = 0.085
             dims = [(abs((centered @ eigenvectors[:, i]).max() -
@@ -512,7 +529,9 @@ class SemanticGraspController:
         if cross_z < 0:
             angle_deg = -angle_deg
 
-        rospy.loginfo("[pca] 計算旋轉角度: %.1f° (strategy=%s)", angle_deg, self.pca_strategy)
+        rospy.loginfo("[pca] 計算旋轉角度: %.1f° (strategy=%s, grip_end=%s)",
+                      angle_deg, self.pca_strategy,
+                      "server" if grip_end_3d_base is not None else "geometric")
         return angle_deg
 
     def _rotate_wrist_deg(self, angle_deg):
@@ -1704,8 +1723,18 @@ class SemanticGraspController:
                                       lift_pose.pose.position.y,
                                       lift_pose.pose.position.z])
                 object_pos = tool0_xyz + ee_z_lift * self.tcp_offset
+
+                # 將 server 提供的握持端 3D 座標轉換到 base_link
+                grip_end_base = None
+                if raw.get("grip_end_3d") is not None:
+                    ge_cam = raw["grip_end_3d"].reshape(1, 3)
+                    ge_base = self._transform_points_to_base(ge_cam, raw["frame_id"])
+                    if ge_base is not None:
+                        grip_end_base = ge_base[0]
+
                 angle_deg = self._calculate_pca_rotation_deg(
-                    pts_base, object_pos, self.handover_zone_center_xyz)
+                    pts_base, object_pos, self.handover_zone_center_xyz,
+                    grip_end_3d_base=grip_end_base)
                 if abs(angle_deg) >= self.pca_min_angle_deg:
                     rospy.loginfo("[pca] 執行旋轉 %.1f°...", angle_deg)
                     if self._rotate_wrist_deg(angle_deg):

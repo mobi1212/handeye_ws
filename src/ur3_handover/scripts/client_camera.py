@@ -540,16 +540,42 @@ class AnyGraspROSClient:
             }
             self.grasp_pub.publish(json.dumps(grasp_meta))
 
+            # 解析 server 回傳的握持端像素座標 → 反投影為 3D
+            grip_end_3d = None
+            grip_end_px = result.get('grip_end_px')
+            if grip_end_px is not None and self.cv_depth is not None and self.fx is not None:
+                try:
+                    u, v = int(round(grip_end_px[0])), int(round(grip_end_px[1]))
+                    h, w = self.cv_depth.shape
+                    if 0 <= v < h and 0 <= u < w:
+                        d_mm = float(self.cv_depth[v, u])
+                        if 50.0 < d_mm < 2000.0:
+                            d_m = d_mm * 0.001
+                            grip_end_3d = [
+                                (u - self.cx) * d_m / self.fx,
+                                (v - self.cy) * d_m / self.fy,
+                                d_m,
+                            ]
+                            print(f"✋ 握持端 3D (camera): {[f'{v:.3f}' for v in grip_end_3d]}")
+                        else:
+                            print(f"⚠️  握持端深度無效 ({d_mm:.0f}mm)，略過 grip_end_3d")
+                except Exception as e:
+                    print(f"⚠️  grip_end_px 反投影失敗: {e}")
+
             # 發佈物件點雲（供 PCA 旋轉用）
             if cached_mask is not None and self.cv_depth is not None and self.fx is not None:
                 pts = self._extract_object_points_camera_frame(cached_mask, self.cv_depth.copy())
                 if pts is not None:
-                    self.object_points_pub.publish(json.dumps({
+                    msg_dict = {
                         "frame_id": "camera_color_optical_frame",
                         "stamp": stamp.to_sec(),
                         "points": pts.tolist(),
-                    }))
-                    print(f"📦 物件點雲已發佈 ({len(pts)} 點)")
+                    }
+                    if grip_end_3d is not None:
+                        msg_dict["grip_end_3d"] = grip_end_3d
+                    self.object_points_pub.publish(json.dumps(msg_dict))
+                    grip_info = " + grip_end" if grip_end_3d else ""
+                    print(f"📦 物件點雲已發佈 ({len(pts)} 點{grip_info})")
 
             pose_msg = PoseStamped()
             pose_msg.header.frame_id = "camera_color_optical_frame"
