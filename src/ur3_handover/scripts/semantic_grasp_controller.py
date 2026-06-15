@@ -13,7 +13,7 @@ from copy import deepcopy
 # 確保從 scripts 目錄直接載入，避免 catkin relay exec() 的 import 問題
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
 import rospy
-from geometry_msgs.msg import Point, PoseStamped
+from geometry_msgs.msg import Point, PoseStamped, Quaternion
 from std_msgs.msg import String
 from visualization_msgs.msg import Marker, MarkerArray
 from tf.transformations import quaternion_matrix, quaternion_multiply, quaternion_from_euler, quaternion_from_matrix, euler_from_quaternion
@@ -520,7 +520,7 @@ class SemanticGraspController:
         if np.linalg.norm(current_dir) < 1e-6:
             return 0.0
         current_dir /= np.linalg.norm(current_dir)
-        if np.dot(current_dir, target_dir) < 0:
+        if self.pca_strategy != "functional_end" and np.dot(current_dir, target_dir) < 0:
             current_dir = -current_dir
 
         cos_a = np.clip(np.dot(current_dir, target_dir), -1.0, 1.0)
@@ -1026,6 +1026,21 @@ class SemanticGraspController:
         except KeyError as e:
             rospy.logwarn("[p2p] IK 解缺少關節 %s，退回 pose target 規劃", e)
             return None
+
+        # IK 等價分支 unwrap：把每個關節 normalize 到最接近當前值的等價角
+        current = self.group.get_current_joint_values()
+        TWO_PI = 2.0 * math.pi
+        for i in range(min(len(joint_target), len(current))):
+            t = joint_target[i]
+            while t - current[i] > math.pi:
+                t -= TWO_PI
+            while t - current[i] < -math.pi:
+                t += TWO_PI
+            if t > TWO_PI:
+                t -= TWO_PI
+            elif t < -TWO_PI:
+                t += TWO_PI
+            joint_target[i] = t
 
         rospy.loginfo("[p2p] 採用最近 IK 分支作為 joint target")
         return joint_target
@@ -1736,15 +1751,16 @@ class SemanticGraspController:
                     pts_base, object_pos, self.handover_zone_center_xyz,
                     grip_end_3d_base=grip_end_base)
                 if abs(angle_deg) >= self.pca_min_angle_deg:
-                    rospy.loginfo("[pca] 執行旋轉 %.1f°...", angle_deg)
-                    if self._rotate_wrist_deg(angle_deg):
-                        # 以旋轉後姿態更新 lift_pose，供後續交接區規劃使用
-                        cur = self.group.get_current_pose().pose
-                        lift_pose = self.make_pose_stamped(
-                            [lift_pose.pose.position.x,
-                             lift_pose.pose.position.y,
-                             lift_pose.pose.position.z],
-                            cur.orientation)
+                    # 右乘繞工具自身 Z 軸，避免獨立腕部運動累積 wrist_3 超界
+                    q_cur = [lift_pose.pose.orientation.x, lift_pose.pose.orientation.y,
+                             lift_pose.pose.orientation.z, lift_pose.pose.orientation.w]
+                    ee_z = quaternion_matrix(q_cur)[:3, 2]
+                    local_deg = -angle_deg if ee_z[2] >= 0 else angle_deg
+                    q_rot_local = quaternion_from_euler(0, 0, math.radians(local_deg))
+                    q_new = quaternion_multiply(q_cur, q_rot_local)
+                    self._active_handover_orientation = Quaternion(
+                        x=q_new[0], y=q_new[1], z=q_new[2], w=q_new[3])
+                    rospy.loginfo("[pca] 旋轉 %.1f° 併入交接姿態（動作 E 一次到位）", angle_deg)
                 else:
                     rospy.loginfo("[pca] 角度 %.1f° 低於閾值 %.1f°，跳過旋轉",
                                   angle_deg, self.pca_min_angle_deg)
