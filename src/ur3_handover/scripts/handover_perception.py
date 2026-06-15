@@ -14,6 +14,7 @@ from collections import deque
 
 import cv2
 import mediapipe as mp
+import message_filters
 import numpy as np
 import rospy
 import tf2_ros
@@ -68,6 +69,10 @@ class HandoverPerceptionNode:
             "/semantic_handover/markers")
         self.process_hz = float(self._get_param(
             "~process_hz", "/semantic_handover/process_hz", 8.0))
+        self.rgb_depth_sync_slop = float(self._get_param(
+            "~rgb_depth_sync_slop", "/semantic_handover/rgb_depth_sync_slop", 0.08))
+        self.rgb_depth_sync_queue_size = int(self._get_param(
+            "~rgb_depth_sync_queue_size", "/semantic_handover/rgb_depth_sync_queue_size", 5))
         self.model_path = self._get_param("~model_path", None, default_model_path)
         self.depth_scale = float(self._get_param("~depth_scale", None, 1000.0))
         self.depth_sample_radius_px = int(self._get_param(
@@ -163,8 +168,15 @@ class HandoverPerceptionNode:
 
         self.hand_state_pub = rospy.Publisher(self.hand_state_topic, String, queue_size=1)
         self.marker_pub = rospy.Publisher(self.marker_topic, Marker, queue_size=20)
-        self.color_sub = rospy.Subscriber(self.color_topic, Image, self._color_cb, queue_size=1)
-        self.depth_sub = rospy.Subscriber(self.depth_topic, Image, self._depth_cb, queue_size=1)
+        self.color_sub = message_filters.Subscriber(self.color_topic, Image, queue_size=1)
+        self.depth_sub = message_filters.Subscriber(self.depth_topic, Image, queue_size=1)
+        self.rgbd_sync = message_filters.ApproximateTimeSynchronizer(
+            [self.color_sub, self.depth_sub],
+            queue_size=max(2, self.rgb_depth_sync_queue_size),
+            slop=max(0.0, self.rgb_depth_sync_slop),
+            allow_headerless=False,
+        )
+        self.rgbd_sync.registerCallback(self._rgbd_cb)
         self.camera_info_sub = rospy.Subscriber(
             self.camera_info_topic, CameraInfo, self._camera_info_cb, queue_size=1)
 
@@ -174,6 +186,7 @@ class HandoverPerceptionNode:
         self.latest_depth = None
         self.latest_depth_stamp = None
         self.latest_depth_frame = self.default_camera_frame
+        self.latest_rgb_depth_dt = None
 
         self.fx = None
         self.fy = None
@@ -193,11 +206,13 @@ class HandoverPerceptionNode:
 
         rospy.on_shutdown(self._shutdown)
         rospy.loginfo(
-            "[handover] 啟動完成，發布 hand_state: %s, markers: %s，交接區 min=%s max=%s",
+            "[handover] 啟動完成，發布 hand_state: %s, markers: %s，交接區 min=%s max=%s，RGB-D sync slop=%.3fs queue=%d",
             self.hand_state_topic,
             self.marker_topic,
             self.zone_min.tolist(),
             self.zone_max.tolist(),
+            self.rgb_depth_sync_slop,
+            self.rgb_depth_sync_queue_size,
         )
 
     def _get_param(self, private_name, shared_name, default):
@@ -318,12 +333,12 @@ class HandoverPerceptionNode:
         self.cx = float(msg.K[2])
         self.cy = float(msg.K[5])
 
-    def _color_cb(self, msg: Image):
+    def _decode_color_image(self, msg: Image):
         try:
             img = np.frombuffer(msg.data, dtype=np.uint8).reshape(msg.height, msg.width, -1)
         except ValueError as e:
             rospy.logwarn_throttle(5.0, "[handover] color reshape 失敗: %s", e)
-            return
+            return None
 
         if msg.encoding == "rgb8":
             rgb = img
@@ -331,28 +346,48 @@ class HandoverPerceptionNode:
             rgb = img[:, :, ::-1]
         else:
             rospy.logwarn_throttle(5.0, "[handover] 不支援的 color encoding: %s", msg.encoding)
-            return
+            return None
 
-        self.latest_color_rgb = np.ascontiguousarray(rgb)
-        self.latest_color_stamp = msg.header.stamp
-        if msg.header.frame_id:
-            self.latest_color_frame = msg.header.frame_id
+        return np.ascontiguousarray(rgb)
 
-    def _depth_cb(self, msg: Image):
+    def _decode_depth_image(self, msg: Image):
         if msg.encoding not in ("16UC1", "mono16"):
             rospy.logwarn_throttle(5.0, "[handover] 不支援的 depth encoding: %s", msg.encoding)
-            return
+            return None
 
         try:
             depth = np.frombuffer(msg.data, dtype=np.uint16).reshape(msg.height, msg.width)
         except ValueError as e:
             rospy.logwarn_throttle(5.0, "[handover] depth reshape 失敗: %s", e)
+            return None
+
+        return depth
+
+    def _rgbd_cb(self, color_msg: Image, depth_msg: Image):
+        stamp_delta = abs((color_msg.header.stamp - depth_msg.header.stamp).to_sec())
+        if stamp_delta > self.rgb_depth_sync_slop + 1e-6:
+            rospy.logwarn_throttle(
+                5.0,
+                "[handover] RGB-D 同步差 %.3fs 超過 slop %.3fs，略過此幀",
+                stamp_delta,
+                self.rgb_depth_sync_slop,
+            )
             return
 
+        rgb = self._decode_color_image(color_msg)
+        depth = self._decode_depth_image(depth_msg)
+        if rgb is None or depth is None:
+            return
+
+        self.latest_color_rgb = rgb
+        self.latest_color_stamp = color_msg.header.stamp
+        if color_msg.header.frame_id:
+            self.latest_color_frame = color_msg.header.frame_id
         self.latest_depth = depth
-        self.latest_depth_stamp = msg.header.stamp
-        if msg.header.frame_id:
-            self.latest_depth_frame = msg.header.frame_id
+        self.latest_depth_stamp = depth_msg.header.stamp
+        if depth_msg.header.frame_id:
+            self.latest_depth_frame = depth_msg.header.frame_id
+        self.latest_rgb_depth_dt = stamp_delta
 
     def _process_timer(self, _event):
         self._reload_handover_config_if_needed()
@@ -377,6 +412,7 @@ class HandoverPerceptionNode:
         color_rgb = self.latest_color_rgb.copy()
         depth = self.latest_depth.copy()
         stamp = self.latest_color_stamp if self.latest_color_stamp is not None else rospy.Time.now()
+        depth_frame = self.latest_depth_frame or self.latest_color_frame
         result = self.detector.detect(
             mp.Image(image_format=mp.ImageFormat.SRGB, data=color_rgb))
 
@@ -390,6 +426,7 @@ class HandoverPerceptionNode:
             "in_zone": False,
             "reason": "no_hand",
             "num_hands": len(result.hand_landmarks),
+            "rgb_depth_dt": getattr(self, "latest_rgb_depth_dt", None),
         }
         markers = self._build_base_markers(state)
 
@@ -427,7 +464,7 @@ class HandoverPerceptionNode:
             (v - self.cy) * depth_m / self.fy,
             depth_m,
         ], dtype=float)
-        point_base = self._transform_point_to_base(point_cam, stamp)
+        point_base = self._transform_point_to_base(point_cam, stamp, depth_frame)
         if point_base is None:
             state["reason"] = "tf_unavailable"
             self.palm_history.clear()
@@ -435,7 +472,7 @@ class HandoverPerceptionNode:
             return state, self._build_base_markers(state)
 
         landmark_points_base = self._compute_landmark_points_in_base(
-            hand_landmarks, depth, stamp)
+            hand_landmarks, depth, stamp, depth_frame)
         raw_handedness = (
             result.handedness[0][0].category_name
             if result.handedness and result.handedness[0] else "Unknown")
@@ -482,9 +519,9 @@ class HandoverPerceptionNode:
             return None
         return depth_m
 
-    def _transform_point_to_base(self, point_cam_xyz, stamp):
+    def _transform_point_to_base(self, point_cam_xyz, stamp, source_frame=None):
         point_msg = PointStamped()
-        point_msg.header.frame_id = self.latest_depth_frame or self.latest_color_frame
+        point_msg.header.frame_id = source_frame or self.latest_depth_frame or self.latest_color_frame
         point_msg.header.stamp = stamp
         point_msg.point.x = float(point_cam_xyz[0])
         point_msg.point.y = float(point_cam_xyz[1])
@@ -513,7 +550,7 @@ class HandoverPerceptionNode:
         count_score = min(1.0, len(self.palm_history) / float(max(1, self.stability_window)))
         return float(motion_score * count_score)
 
-    def _compute_landmark_points_in_base(self, hand_landmarks, depth, stamp):
+    def _compute_landmark_points_in_base(self, hand_landmarks, depth, stamp, depth_frame):
         h, w = depth.shape[:2]
         points = []
         for lm in hand_landmarks:
@@ -529,7 +566,7 @@ class HandoverPerceptionNode:
                 (v - self.cy) * depth_m / self.fy,
                 depth_m,
             ], dtype=float)
-            point_base = self._transform_point_to_base(point_cam, stamp)
+            point_base = self._transform_point_to_base(point_cam, stamp, depth_frame)
             if point_base is None:
                 points.append(None)
                 continue

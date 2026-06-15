@@ -11,11 +11,12 @@
 #    - handover_keepout_radius / handover_distance_from_hand / handover_max_adjust: handover 微調安全距離
 #    - handover_z_min / handover_z_max: handover 微調物體高度限制
 #    - handover_tracking_*: 等待交接期間低頻追蹤人手的規劃頻率與步長限制
-#    - force_release_threshold: 力矩放手門檻
+#    - release_timeout: 等待放開指令（按 Enter）的逾時秒數
 #    - handover_zone_visible / handover_zone_color_rgba: RViz 交接區顯示樣式
 #    - safety_marker_enabled / safety_marker_topic: RViz 控制端安全區域顯示
 #    - swap_handedness_labels / right_hand_normal_sign / left_hand_normal_sign: 掌心箭頭正反面調整
 #    - handedness_debounce_frames / palm_normal_ema_alpha: 掌心箭頭穩定化
+#    - rgb_depth_sync_slop / rgb_depth_sync_queue_size: RGB-D 同步容許時間與同步佇列大小
 semantic_handover:
   hand_state_topic: /semantic_handover/hand_state        # handover_perception 發出的手部狀態 topic
   marker_topic: /semantic_handover/markers               # RViz 顯示手、掌心、交接區的 Marker topic
@@ -34,7 +35,7 @@ semantic_handover:
   handover_stop_at_zone_entry: true                      # 抬升後先停在進入交接區的入口點，不直接走到中心
   handover_zone_entry_margin: 0.02                       # 入口點內縮距離，避免剛好停在交接區邊界
   handover_object_offset_xyz: [0.0, 0.2, 0.03]            # 舊版 palm+offset 交接偏移；目前主安全微調不再直接依賴它
-  handover_keepout_radius: 0.08                          # 手心安全區半徑；object/TCP 和 tool0 都不可小於此距離
+  handover_keepout_radius: 0.10                          # 手心安全區半徑；object/TCP 和 tool0 都不可小於此距離
   handover_distance_from_hand: 0.20                      # 一次性 fine adjust 希望讓 object/TCP 距手心多遠；tracking 會改用 keepout 邊界
   handover_max_adjust: 0.20                              # 一次性 fine adjust 相對 default_handover_pose 的最大微調距離；tracking 不用此值限制跟手
   handover_min_hand_distance: 0.05                       # 手心距 default object 太近時不微調，避免方向不穩或太靠近手
@@ -65,6 +66,8 @@ semantic_handover:
   palm_normal_ema_alpha: 0.25                            # 掌心法向量 EMA 平滑係數；越小越穩但反應越慢
 
   process_hz: 8.0                                       # handover_perception 處理手部狀態的頻率
+  rgb_depth_sync_slop: 0.08                             # RGB 與 depth 允許的最大時間差秒數；改這項需重啟 handover_perception
+  rgb_depth_sync_queue_size: 5                          # RGB-D 同步器佇列大小；影像延遲或掉幀時可加大，改這項需重啟 handover_perception
   depth_sample_radius_px: 6                             # 從手部 landmark 周圍取深度時的像素搜尋半徑
   min_valid_depth_m: 0.15                               # 有效深度最小值，小於此值視為無效
   max_valid_depth_m: 1.20                               # 有效深度最大值，大於此值視為無效
@@ -73,5 +76,7 @@ semantic_handover:
   hand_state_stability_threshold: 0.80                  # controller 接受 hand_state 的最低穩定度
   handover_hand_timeout: 20.0                           # 一次性 fine adjust 等待穩定手位的最長秒數
 
-  force_release_threshold: 15.0                         # wrench force 相對 baseline 變化超過此值才可能放手
-  force_release_timeout: 60.0                           # 等待人手接取的最長秒數，逾時保持夾持
+  release_timeout: 300.0                                 # 等待放開指令的最長秒數，逾時保持夾持
+  handover_fallback_orientation: true                    # 交接區規劃失敗時，自動清除抓取方向改用預設俯抓方向（default_handover_pose rpy_deg）重試一次
+  grasp_depth: 0.05                                      # AnyGrasp 抓取深度偏移（公尺）；改後存檔即自動重載
+  grip_force: 100                                        # 夾爪夾緊力道（0–235）；改後存檔即自動重載

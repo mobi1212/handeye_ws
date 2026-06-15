@@ -7,8 +7,10 @@ this repository.
 
 - User-facing operation manual: `hackmd.md`
 - On-site quick reference: `note.md`
+- Current system architecture: `docs/SYSTEM_ARCHITECTURE_2026-05-20.md`
+- Code walkthrough for classmates: `docs/CODE_WALKTHROUGH_2026-05-25.md`
+- Bugfix priority backlog: `docs/BUGFIX_PRIORITY_2026-05-19.md`
 - Repo/submodule setup: `docs/REPO_SETUP_AND_SUBMODULE_GUIDE.md`
-- Handover development plan: `docs/UR3_HANDOVER_DEVELOPMENT_PLAN.md`
 
 Do not duplicate long operator instructions here. If a task is about running
 the system, refer to the documents above first.
