@@ -49,6 +49,7 @@ class AnyGraspROSClient:
         # --- 2. ROS 發佈與訂閱 ---
         self.pose_pub = rospy.Publisher('/anygrasp/target_pose', PoseStamped, queue_size=1)
         self.grasp_pub = rospy.Publisher('/anygrasp/target_grasp', String, queue_size=1)
+        self.object_points_pub = rospy.Publisher('/anygrasp/object_points', String, queue_size=1)
         self.brain_trigger_pub = rospy.Publisher('/system/trigger_llm', String, queue_size=1)
         self.brain_done_sub = rospy.Subscriber('/system/llm_done', String, self.brain_done_callback, queue_size=1)
         self.color_sub = rospy.Subscriber("/camera/color/image_raw", Image, self.color_callback)
@@ -539,6 +540,17 @@ class AnyGraspROSClient:
             }
             self.grasp_pub.publish(json.dumps(grasp_meta))
 
+            # 發佈物件點雲（供 PCA 旋轉用）
+            if cached_mask is not None and self.cv_depth is not None and self.fx is not None:
+                pts = self._extract_object_points_camera_frame(cached_mask, self.cv_depth.copy())
+                if pts is not None:
+                    self.object_points_pub.publish(json.dumps({
+                        "frame_id": "camera_color_optical_frame",
+                        "stamp": stamp.to_sec(),
+                        "points": pts.tolist(),
+                    }))
+                    print(f"📦 物件點雲已發佈 ({len(pts)} 點)")
+
             pose_msg = PoseStamped()
             pose_msg.header.frame_id = "camera_color_optical_frame"
             pose_msg.header.stamp = stamp
@@ -568,6 +580,24 @@ class AnyGraspROSClient:
         cv2.line(drawn, tuple(p[2]), tuple(p[4]), (0,255,0), 3)
         cv2.line(drawn, tuple(p[3]), tuple(p[5]), (0,255,0), 3)
         self.ar_overlay_img = drawn  # 靜態保留，直到下一次結果覆蓋
+
+    def _extract_object_points_camera_frame(self, mask, depth_uint16, max_points=500):
+        """mask: H×W float32 (0/1)，depth_uint16: H×W uint16 mm
+        回傳 N×3 float64 camera frame 座標，不足 10 點時回傳 None。"""
+        ys, xs = np.where(mask > 0.5)
+        if len(xs) == 0:
+            return None
+        if len(xs) > max_points:
+            idx = np.random.choice(len(xs), max_points, replace=False)
+            xs, ys = xs[idx], ys[idx]
+        d = depth_uint16[ys, xs].astype(float) * 0.001  # mm → m
+        valid = (d > 0.05) & (d < 2.0)
+        xs, ys, d = xs[valid], ys[valid], d[valid]
+        if len(xs) < 10:
+            return None
+        X = (xs - self.cx) * d / self.fx
+        Y = (ys - self.cy) * d / self.fy
+        return np.stack([X, Y, d], axis=1)
 
 if __name__ == "__main__":
     use_moveit = False

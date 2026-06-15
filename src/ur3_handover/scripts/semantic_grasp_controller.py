@@ -9,6 +9,7 @@ import select
 import os, sys, math, numpy as np
 import traceback
 import yaml
+from copy import deepcopy
 # 確保從 scripts 目錄直接載入，避免 catkin relay exec() 的 import 問題
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
 import rospy
@@ -50,6 +51,12 @@ class SemanticGraspController:
             self._get_param("~handover_fallback_orientation", None, True))
 
         self.retreat_up_height = float(self._get_param("~retreat_up_height", None, 0.14))  # 待機點高度
+
+        # PCA 旋轉（抓取抬升後，前往交接區前原地旋轉腕部對齊物件長軸）
+        self.pca_rotation_enabled = bool(self._get_param("~pca_rotation_enabled", None, False))
+        self.pca_strategy = str(self._get_param("~pca_strategy", None, "geometric"))
+        self.pca_min_angle_deg = float(self._get_param("~pca_min_angle_deg", None, 10.0))
+        self._latest_object_points_raw = None  # {"frame_id", "stamp", "points": ndarray}
 
         self.eef_step  = float(self._get_param("~eef_step", None, 0.02))
         self.vel_scale = float(self._get_param("~vel_scale", None, 0.10))
@@ -261,6 +268,7 @@ class SemanticGraspController:
         rospy.Subscriber("/semantic_grasp/go_home", String, self._cb_go_home)
         rospy.Subscriber(self.hand_state_topic, String, self._hand_state_cb, queue_size=1)
         rospy.Subscriber(self.user_cmd_topic, String, self._user_cmd_cb, queue_size=1)
+        rospy.Subscriber('/anygrasp/object_points', String, self._cb_object_points, queue_size=1)
         self.safety_marker_pub = rospy.Publisher(
             self.safety_marker_topic, MarkerArray, queue_size=1, latch=True)
 
@@ -423,6 +431,115 @@ class SemanticGraspController:
         rospy.loginfo("[p2p] 收到回待機點指令...")
         self.go_to_ready_pose()
 
+    def _cb_object_points(self, msg):
+        try:
+            data = json.loads(msg.data)
+            pts = np.array(data["points"], dtype=float)
+            if len(pts) >= 10:
+                self._latest_object_points_raw = {
+                    "frame_id": data.get("frame_id", "camera_color_optical_frame"),
+                    "stamp": float(data.get("stamp", 0.0)),
+                    "points": pts,
+                }
+        except Exception as e:
+            rospy.logwarn("[pca] object_points 解析失敗: %s", e)
+
+    def _transform_points_to_base(self, points_camera, frame_id):
+        """N×3 camera frame → N×3 base_link frame"""
+        try:
+            T = self.tfbuf.lookup_transform(
+                self.base_frame, frame_id, rospy.Time(0), rospy.Duration(1.0))
+            q = T.transform.rotation
+            t = T.transform.translation
+            M = quaternion_matrix([q.x, q.y, q.z, q.w])
+            M[:3, 3] = [t.x, t.y, t.z]
+            pts_h = np.hstack([points_camera, np.ones((len(points_camera), 1))])
+            return (M @ pts_h.T).T[:, :3]
+        except Exception as e:
+            rospy.logwarn("[pca] TF 轉換失敗: %s", e)
+            return None
+
+    def _calculate_pca_rotation_deg(self, object_points_base, object_pos, target_xyz):
+        """
+        PCA 計算需要繞世界 Z 軸旋轉幾度，使物件長軸/最細面朝向 target_xyz。
+        object_points_base: N×3 base_link 座標
+        object_pos: 物件中心 (base_link)
+        target_xyz: 旋轉目標方向終點 (base_link)
+        回傳旋轉角度 (度)，正值=逆時針。
+        """
+        if object_points_base is None or len(object_points_base) < 10:
+            rospy.logwarn("[pca] 點雲不足，跳過")
+            return 0.0
+
+        target_dir = np.array(target_xyz, dtype=float) - np.array(object_pos, dtype=float)
+        target_dir[2] = 0.0
+        norm = np.linalg.norm(target_dir)
+        if norm < 1e-6:
+            return 0.0
+        target_dir /= norm
+
+        centroid = np.mean(object_points_base, axis=0)
+        centered = object_points_base - centroid
+        cov = np.cov(centered.T)
+        eigenvalues, eigenvectors = np.linalg.eigh(cov)
+
+        if self.pca_strategy == "functional_end":
+            # 主軸（最長方向）朝向目標
+            current_dir = eigenvectors[:, np.argmax(eigenvalues)].copy()
+        else:  # geometric：找夾爪握得住的最細面法向量
+            gripper_max_width = 0.085
+            dims = [(abs((centered @ eigenvectors[:, i]).max() -
+                         (centered @ eigenvectors[:, i]).min()),
+                     eigenvectors[:, i]) for i in range(3)]
+            grippable = [(s, ax) for s, ax in dims if s <= gripper_max_width]
+            if grippable:
+                grippable.sort(key=lambda x: x[0])
+                current_dir = grippable[0][1].copy()
+            else:
+                dims.sort(key=lambda x: x[0])
+                current_dir = dims[0][1].copy()
+
+        current_dir[2] = 0.0
+        if np.linalg.norm(current_dir) < 1e-6:
+            return 0.0
+        current_dir /= np.linalg.norm(current_dir)
+        if np.dot(current_dir, target_dir) < 0:
+            current_dir = -current_dir
+
+        cos_a = np.clip(np.dot(current_dir, target_dir), -1.0, 1.0)
+        angle_deg = math.degrees(math.acos(cos_a))
+        cross_z = float(np.cross(current_dir, target_dir)[2])
+        if cross_z < 0:
+            angle_deg = -angle_deg
+
+        rospy.loginfo("[pca] 計算旋轉角度: %.1f° (strategy=%s)", angle_deg, self.pca_strategy)
+        return angle_deg
+
+    def _rotate_wrist_deg(self, angle_deg):
+        """繞世界 Z 軸原地旋轉腕部，不改變 TCP 位置。
+        成功時更新 _active_handover_orientation，回傳 True。"""
+        current_pose = self.group.get_current_pose().pose
+        q_cur = [current_pose.orientation.x, current_pose.orientation.y,
+                 current_pose.orientation.z, current_pose.orientation.w]
+        q_rot = quaternion_from_euler(0, 0, math.radians(angle_deg))
+        q_new = quaternion_multiply(q_rot, q_cur)
+        target_pose = deepcopy(current_pose)
+        target_pose.orientation.x = q_new[0]
+        target_pose.orientation.y = q_new[1]
+        target_pose.orientation.z = q_new[2]
+        target_pose.orientation.w = q_new[3]
+        plan, fraction = self.group.compute_cartesian_path([target_pose], 0.01, True)
+        if fraction > 0.8:
+            ok = self.group.execute(plan, wait=True)
+            self.group.stop()
+            if ok:
+                self._active_handover_orientation = target_pose.orientation
+                rospy.loginfo("[pca] 手腕旋轉 %.1f° 完成", angle_deg)
+                return True
+        self.group.stop()
+        rospy.logwarn("[pca] 手腕旋轉失敗 (fraction=%.2f)", fraction)
+        return False
+
     def _get_param(self, private_name, shared_name, default):
         if private_name and rospy.has_param(private_name):
             return rospy.get_param(private_name)
@@ -583,6 +700,9 @@ class SemanticGraspController:
             self.safety_marker_enabled))
         self.grasp_depth = float(cfg.get("grasp_depth", self.grasp_depth))
         self.grip_force = int(cfg.get("grip_force", self.grip_force))
+        self.pca_rotation_enabled = bool(cfg.get("pca_rotation_enabled", self.pca_rotation_enabled))
+        self.pca_strategy = str(cfg.get("pca_strategy", self.pca_strategy))
+        self.pca_min_angle_deg = float(cfg.get("pca_min_angle_deg", self.pca_min_angle_deg))
         self._handover_config_mtime = mtime
         rospy.loginfo(
             "[p2p] 已重載 handover config: fine_adjust=%s tracking=%s default_object=%s keepout=%.3f dist=%.3f hand_range=[%.3f, %.3f] max_adjust=%.3f z=[%.3f, %.3f] safety_markers=%s timeout=%.1f grasp_depth=%.3f grip_force=%d",
@@ -1572,6 +1692,35 @@ class SemanticGraspController:
             [grasp_xyz[0], grasp_xyz[1], grasp_xyz[2] + 0.1],
             ps_grasp.pose.orientation)
         if not self.plan_execute_cartesian_to(lift_pose): return
+
+        # ── 動作 D.5：PCA 旋轉（可選）──────────────────────────────────── #
+        if self.pca_rotation_enabled and self._latest_object_points_raw is not None:
+            raw = self._latest_object_points_raw
+            pts_base = self._transform_points_to_base(raw["points"], raw["frame_id"])
+            if pts_base is not None:
+                # 物件中心 = tool0 + ee_z * tcp_offset
+                ee_z_lift = self.get_ee_z_axis_in_base(lift_pose)
+                tool0_xyz = np.array([lift_pose.pose.position.x,
+                                      lift_pose.pose.position.y,
+                                      lift_pose.pose.position.z])
+                object_pos = tool0_xyz + ee_z_lift * self.tcp_offset
+                angle_deg = self._calculate_pca_rotation_deg(
+                    pts_base, object_pos, self.handover_zone_center_xyz)
+                if abs(angle_deg) >= self.pca_min_angle_deg:
+                    rospy.loginfo("[pca] 執行旋轉 %.1f°...", angle_deg)
+                    if self._rotate_wrist_deg(angle_deg):
+                        # 以旋轉後姿態更新 lift_pose，供後續交接區規劃使用
+                        cur = self.group.get_current_pose().pose
+                        lift_pose = self.make_pose_stamped(
+                            [lift_pose.pose.position.x,
+                             lift_pose.pose.position.y,
+                             lift_pose.pose.position.z],
+                            cur.orientation)
+                else:
+                    rospy.loginfo("[pca] 角度 %.1f° 低於閾值 %.1f°，跳過旋轉",
+                                  angle_deg, self.pca_min_angle_deg)
+        elif self.pca_rotation_enabled:
+            rospy.logwarn("[pca] 已啟用但尚未收到點雲，跳過旋轉")
 
         # ── 動作 E：先移動到交接區入口點，再開始微調/追蹤 ───────────────── #
         # Old behavior used default_handover_pose.rpy_deg here. Keep grasp
