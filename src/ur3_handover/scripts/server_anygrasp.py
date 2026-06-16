@@ -900,6 +900,8 @@ class VLMServer:
             "estimated_com_grid": estimated_com_grid,
             "session_dir": session_dir,
         })
+        result["timing"] = dict(timer.records)
+        result["timing"]["total_server_s"] = timer.total()
         if mask_bool is not None:
             ok, encoded_mask = cv2.imencode(".png", (mask_bool.astype(np.uint8) * 255))
             if ok:

@@ -7,9 +7,9 @@ Semantic Grasp Controller (AnyGrasp 6D Pose 接收版)
 import json
 import select
 import os, sys, math, numpy as np
+import time
 import traceback
 import yaml
-from copy import deepcopy
 # 確保從 scripts 目錄直接載入，避免 catkin relay exec() 的 import 問題
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
 import rospy
@@ -57,6 +57,11 @@ class SemanticGraspController:
         self.pca_strategy = str(self._get_param("~pca_strategy", None, "geometric"))
         self.pca_min_angle_deg = float(self._get_param("~pca_min_angle_deg", None, 10.0))
         self._latest_object_points_raw = None  # {"frame_id", "stamp", "points": ndarray}
+
+        # 計時紀錄：Phase1（client/server 感知）+ Phase2（抓取執行）
+        self._phase1_timing = None       # 來自 client 的 Phase1 計時 dict
+        self._phase2_start_time = None   # Phase2 開始時間 (time.perf_counter())
+        self._phase2_release_done = False
 
         self.eef_step  = float(self._get_param("~eef_step", None, 0.02))
         self.vel_scale = float(self._get_param("~vel_scale", None, 0.10))
@@ -292,6 +297,8 @@ class SemanticGraspController:
         except json.JSONDecodeError:
             rospy.logerr("[p2p] grasp metadata JSON 解析失敗: %s", msg.data)
             return
+
+        self._phase1_timing = grasp.get("timing")
 
         required_keys = ("translation", "rotation")
         missing = [key for key in required_keys if key not in grasp]
@@ -534,29 +541,28 @@ class SemanticGraspController:
                       "server" if grip_end_3d_base is not None else "geometric")
         return angle_deg
 
-    def _rotate_wrist_deg(self, angle_deg):
-        """繞世界 Z 軸原地旋轉腕部，不改變 TCP 位置。
+    def _rotate_in_place_world_z(self, angle_deg, current_pose):
+        """原地繞世界 Z 軸旋轉 angle_deg 度（位置不變），由 IK 自行決定哪些關節參與。
+        側抓（工具 Z 軸接近水平）或下抓（工具 Z 軸接近垂直）都適用：
+        因為旋轉是在世界座標系直接定義，不依賴工具當前姿態。
+        實際最短路徑由 solve_nearest_ik 的 unwrap + joint_plan_execute 的多次取最短保證
+        （下抓時通常會自然解出幾乎只動 wrist_3 的解；側抓則會解出對應的關節組合）。
         成功時更新 _active_handover_orientation，回傳 True。"""
-        current_pose = self.group.get_current_pose().pose
         q_cur = [current_pose.orientation.x, current_pose.orientation.y,
                  current_pose.orientation.z, current_pose.orientation.w]
-        q_rot = quaternion_from_euler(0, 0, math.radians(angle_deg))
-        q_new = quaternion_multiply(q_rot, q_cur)
-        target_pose = deepcopy(current_pose)
-        target_pose.orientation.x = q_new[0]
-        target_pose.orientation.y = q_new[1]
-        target_pose.orientation.z = q_new[2]
-        target_pose.orientation.w = q_new[3]
-        plan, fraction = self.group.compute_cartesian_path([target_pose], 0.01, True)
-        if fraction > 0.8:
-            ok = self.group.execute(plan, wait=True)
-            self.group.stop()
-            if ok:
-                self._active_handover_orientation = target_pose.orientation
-                rospy.loginfo("[pca] 手腕旋轉 %.1f° 完成", angle_deg)
-                return True
-        self.group.stop()
-        rospy.logwarn("[pca] 手腕旋轉失敗 (fraction=%.2f)", fraction)
+        q_rot_world = quaternion_from_euler(0, 0, math.radians(angle_deg))
+        q_new = quaternion_multiply(q_rot_world, q_cur)  # 左乘 = 世界座標系旋轉
+        ps_target = self.make_pose_stamped(
+            [current_pose.position.x, current_pose.position.y, current_pose.position.z],
+            Quaternion(x=q_new[0], y=q_new[1], z=q_new[2], w=q_new[3]))
+
+        ok, _ = self.joint_plan_execute(
+            ps_target, "pca_rotate", log_failure_as_error=False)
+        if ok:
+            self._active_handover_orientation = self.group.get_current_pose().pose.orientation
+            rospy.loginfo("[pca] 原地旋轉 %.1f°（世界 Z 軸，最短路徑）完成", angle_deg)
+            return True
+        rospy.logwarn("[pca] 原地旋轉規劃/執行失敗，維持原姿態")
         return False
 
     def _get_param(self, private_name, shared_name, default):
@@ -1454,6 +1460,8 @@ class SemanticGraspController:
         self._abort_requested = False
         self._release_requested = False
         self._active_handover_orientation = None
+        self._phase2_start_time = None
+        self._phase2_release_done = False
 
     def _get_recent_hand_state(self):
         state = self._latest_hand_state
@@ -1631,8 +1639,35 @@ class SemanticGraspController:
         ok, _ = self.joint_plan_execute(ps_ready, "待機點")
         if ok:
             rospy.loginfo("[p2p] ✅ 已到達待機點，等待下一次任務")
+            if self._phase2_start_time is not None and self._phase2_release_done:
+                phase2_total_s = time.perf_counter() - self._phase2_start_time
+                rospy.loginfo(
+                    "[p2p] ⏱️ Phase2 總時間（開始抓取→交接→釋放→回待機點): %.2f s",
+                    phase2_total_s)
+                self._log_combined_timing_summary(phase2_total_s)
+                self._phase2_start_time = None
+                self._phase2_release_done = False
+                self._phase1_timing = None
         else:
             rospy.logerr("[p2p] 無法到達待機點，請手動確認安全")
+
+    def _log_combined_timing_summary(self, phase2_total_s):
+        p1 = self._phase1_timing or {}
+        client_total_s = p1.get("client_total_s")
+        rospy.loginfo("======== 任務時間總結 ========")
+        if client_total_s is not None:
+            rospy.loginfo("  Phase1 感知總時間: %.2f s", client_total_s)
+            if p1.get("gemini_s") is not None:
+                rospy.loginfo("    - Gemini 回應時間: %.2f s", p1["gemini_s"])
+            if p1.get("anygrasp_s") is not None:
+                rospy.loginfo("    - Server AnyGrasp 模型推論時間: %.2f s", p1["anygrasp_s"])
+        else:
+            rospy.loginfo("  Phase1 感知總時間: N/A（未收到計時資料）")
+            client_total_s = 0.0
+        rospy.loginfo("  Phase2 抓取執行總時間: %.2f s", phase2_total_s)
+        rospy.loginfo("  ---------------------------")
+        rospy.loginfo("  總計（Phase1+Phase2): %.2f s", client_total_s + phase2_total_s)
+        rospy.loginfo("================================")
 
     def _prompt_ready(self):
         """任務結束（無論成功/失敗）都詢問是否回待機點"""
@@ -1702,6 +1737,7 @@ class SemanticGraspController:
             else:
                 break
 
+        self._phase2_start_time = time.perf_counter()
         if not self.group.execute(plan, wait=True):
             rospy.logerr("[p2p] Pre-Grasp 執行失敗"); return
         self.group.stop()
@@ -1751,16 +1787,12 @@ class SemanticGraspController:
                     pts_base, object_pos, self.handover_zone_center_xyz,
                     grip_end_3d_base=grip_end_base)
                 if abs(angle_deg) >= self.pca_min_angle_deg:
-                    # 右乘繞工具自身 Z 軸，避免獨立腕部運動累積 wrist_3 超界
-                    q_cur = [lift_pose.pose.orientation.x, lift_pose.pose.orientation.y,
-                             lift_pose.pose.orientation.z, lift_pose.pose.orientation.w]
-                    ee_z = quaternion_matrix(q_cur)[:3, 2]
-                    local_deg = -angle_deg if ee_z[2] >= 0 else angle_deg
-                    q_rot_local = quaternion_from_euler(0, 0, math.radians(local_deg))
-                    q_new = quaternion_multiply(q_cur, q_rot_local)
-                    self._active_handover_orientation = Quaternion(
-                        x=q_new[0], y=q_new[1], z=q_new[2], w=q_new[3])
-                    rospy.loginfo("[pca] 旋轉 %.1f° 併入交接姿態（動作 E 一次到位）", angle_deg)
+                    # 原地繞世界 Z 軸旋轉，側抓/下抓皆適用，IK 自行決定最短路徑關節組合
+                    if self._rotate_in_place_world_z(angle_deg, lift_pose.pose):
+                        cur_pose = self.group.get_current_pose().pose
+                        lift_pose = self.make_pose_stamped(
+                            [cur_pose.position.x, cur_pose.position.y, cur_pose.position.z],
+                            cur_pose.orientation)
                 else:
                     rospy.loginfo("[pca] 角度 %.1f° 低於閾值 %.1f°，跳過旋轉",
                                   angle_deg, self.pca_min_angle_deg)
@@ -1872,6 +1904,11 @@ class SemanticGraspController:
         # ── 動作 H：張開夾爪 ────────────────────────────────────────────── #
         if self.g: self.g.move_and_wait_for_pos(0, self.grip_speed, self.grip_force)
         rospy.loginfo("[p2p] 夾爪張開，物體已交接")
+
+        if self._phase2_start_time is not None:
+            release_elapsed = time.perf_counter() - self._phase2_start_time
+            rospy.loginfo("[p2p] ⏱️ 抓取→交接→釋放 耗時: %.2f s", release_elapsed)
+        self._phase2_release_done = True
 
         rospy.loginfo("[p2p] 🎉 交接完成！")
 

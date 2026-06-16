@@ -495,9 +495,19 @@ class AnyGraspROSClient:
             self.socket.setsockopt(zmq.LINGER, 0)
             self.socket.connect(self.server_addr)
             return
-        print(f"⏱️ 運算耗時: {time.time() - start_t:.2f}s")
+        client_total_s = time.time() - start_t
+        print(f"⏱️ 運算耗時: {client_total_s:.2f}s")
 
         if result['status'] == 'success':
+            timing = result.get('timing', {})
+            gemini_s = timing.get('Gemini')
+            anygrasp_s = timing.get('AnyGrasp')
+            server_total_s = timing.get('total_server_s')
+            print(
+                f"⏱️ 細項 — Gemini: {f'{gemini_s:.2f}s' if gemini_s is not None else 'N/A'}, "
+                f"AnyGrasp: {f'{anygrasp_s:.2f}s' if anygrasp_s is not None else 'N/A'}, "
+                f"server 總計: {f'{server_total_s:.2f}s' if server_total_s is not None else 'N/A'}"
+            )
             print(f"🎯 獲得 6D 座標，分數: {result['score']:.4f}")
             if result.get('target_grids'):
                 print(f"   target_grids: {result.get('target_grids')}")
@@ -537,6 +547,12 @@ class AnyGraspROSClient:
                 "score": float(result.get('score', 0.0)),
                 "width": float(result.get('width', 0.0)),
                 "depth": float(result.get('depth', 0.0)),
+                "timing": {
+                    "client_total_s": client_total_s,
+                    "gemini_s": gemini_s,
+                    "anygrasp_s": anygrasp_s,
+                    "server_total_s": server_total_s,
+                },
             }
             self.grasp_pub.publish(json.dumps(grasp_meta))
 
