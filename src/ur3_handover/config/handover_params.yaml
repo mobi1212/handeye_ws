@@ -80,8 +80,3 @@ semantic_handover:
   handover_fallback_orientation: true                    # 交接區規劃失敗時，自動清除抓取方向改用預設俯抓方向（default_handover_pose rpy_deg）重試一次
   grasp_depth: 0.05                                      # AnyGrasp 抓取深度偏移（公尺）；改後存檔即自動重載
   grip_force: 100                                        # 夾爪夾緊力道（0–235）；改後存檔即自動重載
-
-  # PCA 旋轉（抓取抬升後、前往交接區前，原地旋轉腕部使物件對齊人手方向）
-  pca_rotation_enabled: true         # sim debug 後開啟；若需關閉改 false 存檔即熱載入
-  pca_strategy: functional_end       # geometric=找最細面朝向目標，functional_end=握持端對齊目標
-  pca_min_angle_deg: 10.0            # 低於此角度不旋轉，避免微幅抖動

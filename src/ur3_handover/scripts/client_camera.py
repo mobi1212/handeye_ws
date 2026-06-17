@@ -49,7 +49,6 @@ class AnyGraspROSClient:
         # --- 2. ROS 發佈與訂閱 ---
         self.pose_pub = rospy.Publisher('/anygrasp/target_pose', PoseStamped, queue_size=1)
         self.grasp_pub = rospy.Publisher('/anygrasp/target_grasp', String, queue_size=1)
-        self.object_points_pub = rospy.Publisher('/anygrasp/object_points', String, queue_size=1)
         self.brain_trigger_pub = rospy.Publisher('/system/trigger_llm', String, queue_size=1)
         self.brain_done_sub = rospy.Subscriber('/system/llm_done', String, self.brain_done_callback, queue_size=1)
         self.color_sub = rospy.Subscriber("/camera/color/image_raw", Image, self.color_callback)
@@ -495,9 +494,19 @@ class AnyGraspROSClient:
             self.socket.setsockopt(zmq.LINGER, 0)
             self.socket.connect(self.server_addr)
             return
-        print(f"⏱️ 運算耗時: {time.time() - start_t:.2f}s")
+        client_total_s = time.time() - start_t
+        print(f"⏱️ 運算耗時: {client_total_s:.2f}s")
 
         if result['status'] == 'success':
+            timing = result.get('timing', {})
+            gemini_s = timing.get('Gemini')
+            anygrasp_s = timing.get('AnyGrasp')
+            server_total_s = timing.get('total_server_s')
+            print(
+                f"⏱️ 細項 — Gemini: {f'{gemini_s:.2f}s' if gemini_s is not None else 'N/A'}, "
+                f"AnyGrasp: {f'{anygrasp_s:.2f}s' if anygrasp_s is not None else 'N/A'}, "
+                f"server 總計: {f'{server_total_s:.2f}s' if server_total_s is not None else 'N/A'}"
+            )
             print(f"🎯 獲得 6D 座標，分數: {result['score']:.4f}")
             if result.get('target_grids'):
                 print(f"   target_grids: {result.get('target_grids')}")
@@ -537,45 +546,15 @@ class AnyGraspROSClient:
                 "score": float(result.get('score', 0.0)),
                 "width": float(result.get('width', 0.0)),
                 "depth": float(result.get('depth', 0.0)),
+                "timing": {
+                    "client_total_s": client_total_s,
+                    "gemini_s": gemini_s,
+                    "anygrasp_s": anygrasp_s,
+                    "server_total_s": server_total_s,
+                },
+                "grasp_candidates": result.get("grasp_candidates", []),
             }
             self.grasp_pub.publish(json.dumps(grasp_meta))
-
-            # 解析 server 回傳的握持端像素座標 → 反投影為 3D
-            grip_end_3d = None
-            grip_end_px = result.get('grip_end_px')
-            if grip_end_px is not None and self.cv_depth is not None and self.fx is not None:
-                try:
-                    u, v = int(round(grip_end_px[0])), int(round(grip_end_px[1]))
-                    h, w = self.cv_depth.shape
-                    if 0 <= v < h and 0 <= u < w:
-                        d_mm = float(self.cv_depth[v, u])
-                        if 50.0 < d_mm < 2000.0:
-                            d_m = d_mm * 0.001
-                            grip_end_3d = [
-                                (u - self.cx) * d_m / self.fx,
-                                (v - self.cy) * d_m / self.fy,
-                                d_m,
-                            ]
-                            print(f"✋ 握持端 3D (camera): {[f'{v:.3f}' for v in grip_end_3d]}")
-                        else:
-                            print(f"⚠️  握持端深度無效 ({d_mm:.0f}mm)，略過 grip_end_3d")
-                except Exception as e:
-                    print(f"⚠️  grip_end_px 反投影失敗: {e}")
-
-            # 發佈物件點雲（供 PCA 旋轉用）
-            if cached_mask is not None and self.cv_depth is not None and self.fx is not None:
-                pts = self._extract_object_points_camera_frame(cached_mask, self.cv_depth.copy())
-                if pts is not None:
-                    msg_dict = {
-                        "frame_id": "camera_color_optical_frame",
-                        "stamp": stamp.to_sec(),
-                        "points": pts.tolist(),
-                    }
-                    if grip_end_3d is not None:
-                        msg_dict["grip_end_3d"] = grip_end_3d
-                    self.object_points_pub.publish(json.dumps(msg_dict))
-                    grip_info = " + grip_end" if grip_end_3d else ""
-                    print(f"📦 物件點雲已發佈 ({len(pts)} 點{grip_info})")
 
             pose_msg = PoseStamped()
             pose_msg.header.frame_id = "camera_color_optical_frame"
@@ -606,24 +585,6 @@ class AnyGraspROSClient:
         cv2.line(drawn, tuple(p[2]), tuple(p[4]), (0,255,0), 3)
         cv2.line(drawn, tuple(p[3]), tuple(p[5]), (0,255,0), 3)
         self.ar_overlay_img = drawn  # 靜態保留，直到下一次結果覆蓋
-
-    def _extract_object_points_camera_frame(self, mask, depth_uint16, max_points=500):
-        """mask: H×W float32 (0/1)，depth_uint16: H×W uint16 mm
-        回傳 N×3 float64 camera frame 座標，不足 10 點時回傳 None。"""
-        ys, xs = np.where(mask > 0.5)
-        if len(xs) == 0:
-            return None
-        if len(xs) > max_points:
-            idx = np.random.choice(len(xs), max_points, replace=False)
-            xs, ys = xs[idx], ys[idx]
-        d = depth_uint16[ys, xs].astype(float) * 0.001  # mm → m
-        valid = (d > 0.05) & (d < 2.0)
-        xs, ys, d = xs[valid], ys[valid], d[valid]
-        if len(xs) < 10:
-            return None
-        X = (xs - self.cx) * d / self.fx
-        Y = (ys - self.cy) * d / self.fy
-        return np.stack([X, Y, d], axis=1)
 
 if __name__ == "__main__":
     use_moveit = False

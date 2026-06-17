@@ -7,13 +7,13 @@ Semantic Grasp Controller (AnyGrasp 6D Pose 接收版)
 import json
 import select
 import os, sys, math, numpy as np
+import time
 import traceback
 import yaml
-from copy import deepcopy
 # 確保從 scripts 目錄直接載入，避免 catkin relay exec() 的 import 問題
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
 import rospy
-from geometry_msgs.msg import Point, PoseStamped, Quaternion
+from geometry_msgs.msg import Point, PoseStamped
 from std_msgs.msg import String
 from visualization_msgs.msg import Marker, MarkerArray
 from tf.transformations import quaternion_matrix, quaternion_multiply, quaternion_from_euler, quaternion_from_matrix, euler_from_quaternion
@@ -52,11 +52,10 @@ class SemanticGraspController:
 
         self.retreat_up_height = float(self._get_param("~retreat_up_height", None, 0.14))  # 待機點高度
 
-        # PCA 旋轉（抓取抬升後，前往交接區前原地旋轉腕部對齊物件長軸）
-        self.pca_rotation_enabled = bool(self._get_param("~pca_rotation_enabled", None, False))
-        self.pca_strategy = str(self._get_param("~pca_strategy", None, "geometric"))
-        self.pca_min_angle_deg = float(self._get_param("~pca_min_angle_deg", None, 10.0))
-        self._latest_object_points_raw = None  # {"frame_id", "stamp", "points": ndarray}
+        # 計時紀錄：Phase1（client/server 感知）+ Phase2（抓取執行）
+        self._phase1_timing = None       # 來自 client 的 Phase1 計時 dict
+        self._phase2_start_time = None   # Phase2 開始時間 (time.perf_counter())
+        self._phase2_release_done = False
 
         self.eef_step  = float(self._get_param("~eef_step", None, 0.02))
         self.vel_scale = float(self._get_param("~vel_scale", None, 0.10))
@@ -268,7 +267,6 @@ class SemanticGraspController:
         rospy.Subscriber("/semantic_grasp/go_home", String, self._cb_go_home)
         rospy.Subscriber(self.hand_state_topic, String, self._hand_state_cb, queue_size=1)
         rospy.Subscriber(self.user_cmd_topic, String, self._user_cmd_cb, queue_size=1)
-        rospy.Subscriber('/anygrasp/object_points', String, self._cb_object_points, queue_size=1)
         self.safety_marker_pub = rospy.Publisher(
             self.safety_marker_topic, MarkerArray, queue_size=1, latch=True)
 
@@ -286,12 +284,78 @@ class SemanticGraspController:
     # ------------------------------------------------------------------ #
     #  ROS callbacks                                                       #
     # ------------------------------------------------------------------ #
+    def _select_reachable_candidate(self, candidates, frame_id):
+        """IK 可達性篩選：對每個候選算出 pre-grasp pose 並呼叫 IK service，
+        回傳第一個 IK 有解的候選；全部無解或 IK service 不可用時回傳 None。"""
+        if self.ik_srv is None:
+            rospy.logwarn("[p2p] IK service 不可用，跳過候選可達性篩選")
+            return None
+
+        try:
+            tf_cam_to_base = self.tfbuf.lookup_transform(
+                self.base_frame, frame_id, rospy.Time(0), rospy.Duration(1.0))
+        except Exception as e:
+            rospy.logwarn("[p2p] 候選可達性篩選：TF 查詢失敗 (%s)，使用最高分候選", e)
+            return None
+
+        tr = tf_cam_to_base.transform.translation
+        T_cam_to_base = quaternion_matrix([
+            tf_cam_to_base.transform.rotation.x,
+            tf_cam_to_base.transform.rotation.y,
+            tf_cam_to_base.transform.rotation.z,
+            tf_cam_to_base.transform.rotation.w,
+        ])
+        T_cam_to_base[:3, 3] = [tr.x, tr.y, tr.z]
+
+        for i, c in enumerate(candidates):
+            rot_cam = np.array(c["rotation"], dtype=float).reshape(3, 3)
+            T_grasp_cam = np.eye(4)
+            T_grasp_cam[:3, :3] = rot_cam
+            T_grasp_cam[:3, 3]  = np.array(c["translation"], dtype=float)
+
+            T_grasp_base = T_cam_to_base @ T_grasp_cam
+
+            q_orig   = quaternion_from_matrix(T_grasp_base)
+            q_mapped = quaternion_multiply(q_orig, quaternion_from_euler(0, -math.pi / 2, 0))
+
+            ps_ref = PoseStamped()
+            ps_ref.header.frame_id = self.base_frame
+            ps_ref.header.stamp    = rospy.Time.now()
+            ps_ref.pose.position.x = T_grasp_base[0, 3]
+            ps_ref.pose.position.y = T_grasp_base[1, 3]
+            ps_ref.pose.position.z = T_grasp_base[2, 3]
+            ps_ref.pose.orientation.x = q_mapped[0]
+            ps_ref.pose.orientation.y = q_mapped[1]
+            ps_ref.pose.orientation.z = q_mapped[2]
+            ps_ref.pose.orientation.w = q_mapped[3]
+
+            _, ps_pre, _ = self.build_robot_grasp_poses(ps_ref, self.grasp_depth)
+            ik_result = self.solve_nearest_ik(ps_pre)
+            if ik_result is not None:
+                rospy.loginfo("[p2p] 候選 #%d (score=%.4f) IK 可達，採用", i, float(c["score"]))
+                return c
+            rospy.loginfo("[p2p] 候選 #%d (score=%.4f) IK 無解，跳過", i, float(c["score"]))
+
+        rospy.logwarn("[p2p] 所有 %d 個候選 IK 均無解，退回最高分候選", len(candidates))
+        return None
+
     def cb_anygrasp_grasp(self, msg: String):
         try:
             grasp = json.loads(msg.data)
         except json.JSONDecodeError:
             rospy.logerr("[p2p] grasp metadata JSON 解析失敗: %s", msg.data)
             return
+
+        self._phase1_timing = grasp.get("timing")
+
+        candidates = grasp.get("grasp_candidates", [])
+        frame_id   = grasp.get("frame_id", "camera_color_optical_frame")
+        if len(candidates) > 1:
+            selected = self._select_reachable_candidate(candidates, frame_id)
+            if selected is not None:
+                grasp = {**grasp, **selected}
+                rospy.loginfo(
+                    "[p2p] 採用可達候選：score=%.4f", float(grasp.get("score", 0.0)))
 
         required_keys = ("translation", "rotation")
         missing = [key for key in required_keys if key not in grasp]
@@ -307,7 +371,7 @@ class SemanticGraspController:
             return
 
         pose_msg = PoseStamped()
-        pose_msg.header.frame_id = grasp.get("frame_id", "camera_color_optical_frame")
+        pose_msg.header.frame_id = frame_id
         stamp_sec = float(grasp.get("stamp", 0.0))
         pose_msg.header.stamp = rospy.Time.from_sec(stamp_sec) if stamp_sec > 0.0 else rospy.Time.now()
         pose_msg.pose.position.x, pose_msg.pose.position.y, pose_msg.pose.position.z = tvec
@@ -430,134 +494,6 @@ class SemanticGraspController:
     def _cb_go_home(self, msg):
         rospy.loginfo("[p2p] 收到回待機點指令...")
         self.go_to_ready_pose()
-
-    def _cb_object_points(self, msg):
-        try:
-            data = json.loads(msg.data)
-            pts = np.array(data["points"], dtype=float)
-            if len(pts) >= 10:
-                entry = {
-                    "frame_id": data.get("frame_id", "camera_color_optical_frame"),
-                    "stamp": float(data.get("stamp", 0.0)),
-                    "points": pts,
-                    "grip_end_3d": None,
-                }
-                if data.get("grip_end_3d") is not None:
-                    entry["grip_end_3d"] = np.array(data["grip_end_3d"], dtype=float)
-                    rospy.loginfo("[pca] 收到握持端 3D (camera): (%.3f, %.3f, %.3f)",
-                                  *entry["grip_end_3d"])
-                self._latest_object_points_raw = entry
-        except Exception as e:
-            rospy.logwarn("[pca] object_points 解析失敗: %s", e)
-
-    def _transform_points_to_base(self, points_camera, frame_id):
-        """N×3 camera frame → N×3 base_link frame"""
-        try:
-            T = self.tfbuf.lookup_transform(
-                self.base_frame, frame_id, rospy.Time(0), rospy.Duration(1.0))
-            q = T.transform.rotation
-            t = T.transform.translation
-            M = quaternion_matrix([q.x, q.y, q.z, q.w])
-            M[:3, 3] = [t.x, t.y, t.z]
-            pts_h = np.hstack([points_camera, np.ones((len(points_camera), 1))])
-            return (M @ pts_h.T).T[:, :3]
-        except Exception as e:
-            rospy.logwarn("[pca] TF 轉換失敗: %s", e)
-            return None
-
-    def _calculate_pca_rotation_deg(self, object_points_base, object_pos, target_xyz,
-                                    grip_end_3d_base=None):
-        """
-        PCA 計算需要繞世界 Z 軸旋轉幾度，使握持端朝向 target_xyz。
-        object_points_base : N×3 base_link 座標
-        object_pos         : 物件中心 (base_link)
-        target_xyz         : 旋轉目標方向終點 (base_link)，通常為交接區中心
-        grip_end_3d_base   : server 提供的握持端 3D 座標 (base_link)，可為 None
-        回傳旋轉角度 (度)，正值=逆時針。
-        """
-        if object_points_base is None or len(object_points_base) < 10:
-            rospy.logwarn("[pca] 點雲不足，跳過")
-            return 0.0
-
-        target_dir = np.array(target_xyz, dtype=float) - np.array(object_pos, dtype=float)
-        target_dir[2] = 0.0
-        norm = np.linalg.norm(target_dir)
-        if norm < 1e-6:
-            return 0.0
-        target_dir /= norm
-
-        centroid = np.mean(object_points_base, axis=0)
-        centered = object_points_base - centroid
-        cov = np.cov(centered.T)
-        eigenvalues, eigenvectors = np.linalg.eigh(cov)
-
-        if self.pca_strategy == "functional_end":
-            principal_axis = eigenvectors[:, np.argmax(eigenvalues)].copy()
-            if grip_end_3d_base is not None:
-                # server 已知道哪端是握持端：讓主軸指向握持端那側
-                centroid_to_grip = np.array(grip_end_3d_base, dtype=float) - centroid
-                if np.dot(centroid_to_grip, principal_axis) < 0:
-                    principal_axis = -principal_axis
-                rospy.loginfo("[pca] 使用 server grip_end 確認握持端方向")
-            else:
-                # 無 server 資訊：退回幾何估算（主軸對齊目標方向）
-                rospy.logwarn("[pca] functional_end 策略無 grip_end_3d，改用幾何估算")
-            current_dir = principal_axis
-        else:  # geometric：找夾爪握得住的最細面法向量
-            gripper_max_width = 0.085
-            dims = [(abs((centered @ eigenvectors[:, i]).max() -
-                         (centered @ eigenvectors[:, i]).min()),
-                     eigenvectors[:, i]) for i in range(3)]
-            grippable = [(s, ax) for s, ax in dims if s <= gripper_max_width]
-            if grippable:
-                grippable.sort(key=lambda x: x[0])
-                current_dir = grippable[0][1].copy()
-            else:
-                dims.sort(key=lambda x: x[0])
-                current_dir = dims[0][1].copy()
-
-        current_dir[2] = 0.0
-        if np.linalg.norm(current_dir) < 1e-6:
-            return 0.0
-        current_dir /= np.linalg.norm(current_dir)
-        if self.pca_strategy != "functional_end" and np.dot(current_dir, target_dir) < 0:
-            current_dir = -current_dir
-
-        cos_a = np.clip(np.dot(current_dir, target_dir), -1.0, 1.0)
-        angle_deg = math.degrees(math.acos(cos_a))
-        cross_z = float(np.cross(current_dir, target_dir)[2])
-        if cross_z < 0:
-            angle_deg = -angle_deg
-
-        rospy.loginfo("[pca] 計算旋轉角度: %.1f° (strategy=%s, grip_end=%s)",
-                      angle_deg, self.pca_strategy,
-                      "server" if grip_end_3d_base is not None else "geometric")
-        return angle_deg
-
-    def _rotate_wrist_deg(self, angle_deg):
-        """繞世界 Z 軸原地旋轉腕部，不改變 TCP 位置。
-        成功時更新 _active_handover_orientation，回傳 True。"""
-        current_pose = self.group.get_current_pose().pose
-        q_cur = [current_pose.orientation.x, current_pose.orientation.y,
-                 current_pose.orientation.z, current_pose.orientation.w]
-        q_rot = quaternion_from_euler(0, 0, math.radians(angle_deg))
-        q_new = quaternion_multiply(q_rot, q_cur)
-        target_pose = deepcopy(current_pose)
-        target_pose.orientation.x = q_new[0]
-        target_pose.orientation.y = q_new[1]
-        target_pose.orientation.z = q_new[2]
-        target_pose.orientation.w = q_new[3]
-        plan, fraction = self.group.compute_cartesian_path([target_pose], 0.01, True)
-        if fraction > 0.8:
-            ok = self.group.execute(plan, wait=True)
-            self.group.stop()
-            if ok:
-                self._active_handover_orientation = target_pose.orientation
-                rospy.loginfo("[pca] 手腕旋轉 %.1f° 完成", angle_deg)
-                return True
-        self.group.stop()
-        rospy.logwarn("[pca] 手腕旋轉失敗 (fraction=%.2f)", fraction)
-        return False
 
     def _get_param(self, private_name, shared_name, default):
         if private_name and rospy.has_param(private_name):
@@ -719,9 +655,6 @@ class SemanticGraspController:
             self.safety_marker_enabled))
         self.grasp_depth = float(cfg.get("grasp_depth", self.grasp_depth))
         self.grip_force = int(cfg.get("grip_force", self.grip_force))
-        self.pca_rotation_enabled = bool(cfg.get("pca_rotation_enabled", self.pca_rotation_enabled))
-        self.pca_strategy = str(cfg.get("pca_strategy", self.pca_strategy))
-        self.pca_min_angle_deg = float(cfg.get("pca_min_angle_deg", self.pca_min_angle_deg))
         self._handover_config_mtime = mtime
         rospy.loginfo(
             "[p2p] 已重載 handover config: fine_adjust=%s tracking=%s default_object=%s keepout=%.3f dist=%.3f hand_range=[%.3f, %.3f] max_adjust=%.3f z=[%.3f, %.3f] safety_markers=%s timeout=%.1f grasp_depth=%.3f grip_force=%d",
@@ -1026,21 +959,6 @@ class SemanticGraspController:
         except KeyError as e:
             rospy.logwarn("[p2p] IK 解缺少關節 %s，退回 pose target 規劃", e)
             return None
-
-        # IK 等價分支 unwrap：把每個關節 normalize 到最接近當前值的等價角
-        current = self.group.get_current_joint_values()
-        TWO_PI = 2.0 * math.pi
-        for i in range(min(len(joint_target), len(current))):
-            t = joint_target[i]
-            while t - current[i] > math.pi:
-                t -= TWO_PI
-            while t - current[i] < -math.pi:
-                t += TWO_PI
-            if t > TWO_PI:
-                t -= TWO_PI
-            elif t < -TWO_PI:
-                t += TWO_PI
-            joint_target[i] = t
 
         rospy.loginfo("[p2p] 採用最近 IK 分支作為 joint target")
         return joint_target
@@ -1454,6 +1372,8 @@ class SemanticGraspController:
         self._abort_requested = False
         self._release_requested = False
         self._active_handover_orientation = None
+        self._phase2_start_time = None
+        self._phase2_release_done = False
 
     def _get_recent_hand_state(self):
         state = self._latest_hand_state
@@ -1631,8 +1551,35 @@ class SemanticGraspController:
         ok, _ = self.joint_plan_execute(ps_ready, "待機點")
         if ok:
             rospy.loginfo("[p2p] ✅ 已到達待機點，等待下一次任務")
+            if self._phase2_start_time is not None and self._phase2_release_done:
+                phase2_total_s = time.perf_counter() - self._phase2_start_time
+                rospy.loginfo(
+                    "[p2p] ⏱️ Phase2 總時間（開始抓取→交接→釋放→回待機點): %.2f s",
+                    phase2_total_s)
+                self._log_combined_timing_summary(phase2_total_s)
+                self._phase2_start_time = None
+                self._phase2_release_done = False
+                self._phase1_timing = None
         else:
             rospy.logerr("[p2p] 無法到達待機點，請手動確認安全")
+
+    def _log_combined_timing_summary(self, phase2_total_s):
+        p1 = self._phase1_timing or {}
+        client_total_s = p1.get("client_total_s")
+        rospy.loginfo("======== 任務時間總結 ========")
+        if client_total_s is not None:
+            rospy.loginfo("  Phase1 感知總時間: %.2f s", client_total_s)
+            if p1.get("gemini_s") is not None:
+                rospy.loginfo("    - Gemini 回應時間: %.2f s", p1["gemini_s"])
+            if p1.get("anygrasp_s") is not None:
+                rospy.loginfo("    - Server AnyGrasp 模型推論時間: %.2f s", p1["anygrasp_s"])
+        else:
+            rospy.loginfo("  Phase1 感知總時間: N/A（未收到計時資料）")
+            client_total_s = 0.0
+        rospy.loginfo("  Phase2 抓取執行總時間: %.2f s", phase2_total_s)
+        rospy.loginfo("  ---------------------------")
+        rospy.loginfo("  總計（Phase1+Phase2): %.2f s", client_total_s + phase2_total_s)
+        rospy.loginfo("================================")
 
     def _prompt_ready(self):
         """任務結束（無論成功/失敗）都詢問是否回待機點"""
@@ -1702,6 +1649,7 @@ class SemanticGraspController:
             else:
                 break
 
+        self._phase2_start_time = time.perf_counter()
         if not self.group.execute(plan, wait=True):
             rospy.logerr("[p2p] Pre-Grasp 執行失敗"); return
         self.group.stop()
@@ -1726,46 +1674,6 @@ class SemanticGraspController:
             [grasp_xyz[0], grasp_xyz[1], grasp_xyz[2] + 0.1],
             ps_grasp.pose.orientation)
         if not self.plan_execute_cartesian_to(lift_pose): return
-
-        # ── 動作 D.5：PCA 旋轉（可選）──────────────────────────────────── #
-        if self.pca_rotation_enabled and self._latest_object_points_raw is not None:
-            raw = self._latest_object_points_raw
-            pts_base = self._transform_points_to_base(raw["points"], raw["frame_id"])
-            if pts_base is not None:
-                # 物件中心 = tool0 + ee_z * tcp_offset
-                ee_z_lift = self.get_ee_z_axis_in_base(lift_pose)
-                tool0_xyz = np.array([lift_pose.pose.position.x,
-                                      lift_pose.pose.position.y,
-                                      lift_pose.pose.position.z])
-                object_pos = tool0_xyz + ee_z_lift * self.tcp_offset
-
-                # 將 server 提供的握持端 3D 座標轉換到 base_link
-                grip_end_base = None
-                if raw.get("grip_end_3d") is not None:
-                    ge_cam = raw["grip_end_3d"].reshape(1, 3)
-                    ge_base = self._transform_points_to_base(ge_cam, raw["frame_id"])
-                    if ge_base is not None:
-                        grip_end_base = ge_base[0]
-
-                angle_deg = self._calculate_pca_rotation_deg(
-                    pts_base, object_pos, self.handover_zone_center_xyz,
-                    grip_end_3d_base=grip_end_base)
-                if abs(angle_deg) >= self.pca_min_angle_deg:
-                    # 右乘繞工具自身 Z 軸，避免獨立腕部運動累積 wrist_3 超界
-                    q_cur = [lift_pose.pose.orientation.x, lift_pose.pose.orientation.y,
-                             lift_pose.pose.orientation.z, lift_pose.pose.orientation.w]
-                    ee_z = quaternion_matrix(q_cur)[:3, 2]
-                    local_deg = -angle_deg if ee_z[2] >= 0 else angle_deg
-                    q_rot_local = quaternion_from_euler(0, 0, math.radians(local_deg))
-                    q_new = quaternion_multiply(q_cur, q_rot_local)
-                    self._active_handover_orientation = Quaternion(
-                        x=q_new[0], y=q_new[1], z=q_new[2], w=q_new[3])
-                    rospy.loginfo("[pca] 旋轉 %.1f° 併入交接姿態（動作 E 一次到位）", angle_deg)
-                else:
-                    rospy.loginfo("[pca] 角度 %.1f° 低於閾值 %.1f°，跳過旋轉",
-                                  angle_deg, self.pca_min_angle_deg)
-        elif self.pca_rotation_enabled:
-            rospy.logwarn("[pca] 已啟用但尚未收到點雲，跳過旋轉")
 
         # ── 動作 E：先移動到交接區入口點，再開始微調/追蹤 ───────────────── #
         # Old behavior used default_handover_pose.rpy_deg here. Keep grasp
@@ -1872,6 +1780,11 @@ class SemanticGraspController:
         # ── 動作 H：張開夾爪 ────────────────────────────────────────────── #
         if self.g: self.g.move_and_wait_for_pos(0, self.grip_speed, self.grip_force)
         rospy.loginfo("[p2p] 夾爪張開，物體已交接")
+
+        if self._phase2_start_time is not None:
+            release_elapsed = time.perf_counter() - self._phase2_start_time
+            rospy.loginfo("[p2p] ⏱️ 抓取→交接→釋放 耗時: %.2f s", release_elapsed)
+        self._phase2_release_done = True
 
         rospy.loginfo("[p2p] 🎉 交接完成！")
 
