@@ -49,6 +49,7 @@ class AnyGraspROSClient:
         # --- 2. ROS 發佈與訂閱 ---
         self.pose_pub = rospy.Publisher('/anygrasp/target_pose', PoseStamped, queue_size=1)
         self.grasp_pub = rospy.Publisher('/anygrasp/target_grasp', String, queue_size=1)
+        self.object_points_pub = rospy.Publisher('/anygrasp/object_points', String, queue_size=1)
         self.brain_trigger_pub = rospy.Publisher('/system/trigger_llm', String, queue_size=1)
         self.brain_done_sub = rospy.Subscriber('/system/llm_done', String, self.brain_done_callback, queue_size=1)
         self.color_sub = rospy.Subscriber("/camera/color/image_raw", Image, self.color_callback)
@@ -432,6 +433,62 @@ class AnyGraspROSClient:
             self.send_done = True
             self.send_count += 1
 
+    _TOOL_NORMAL_OBJECTS = {"wrench", "pliers", "hammer"}
+
+    def _reorder_candidates_by_table_normal(self, candidates, depth_raw, mask, object_name):
+        """對工具類物件，用背景深度估算桌面法向量，
+        將候選依接近方向與桌面法向量夾角由小到大重排（最佳在前）。
+        無法計算時原封不動回傳。"""
+        if not any(kw in object_name.lower() for kw in self._TOOL_NORMAL_OBJECTS):
+            return candidates
+        if not candidates or depth_raw is None or self.fx is None:
+            return candidates
+
+        # 建桌面點雲：有效深度且不在物件 mask 內
+        h, w = depth_raw.shape
+        ys, xs = np.mgrid[0:h, 0:w]
+        d = depth_raw.astype(float) * 0.001
+        background = (d > 0.05) & (d < 2.0)
+        if mask is not None:
+            mask_resized = cv2.resize(mask.astype(np.float32), (w, h),
+                                      interpolation=cv2.INTER_NEAREST)
+            background &= ~(mask_resized > 0.5)
+        if not np.any(background):
+            return candidates
+
+        d_v = d[background]
+        x_v = xs[background].astype(float)
+        y_v = ys[background].astype(float)
+        X = (x_v - self.cx) * d_v / self.fx
+        Y = (y_v - self.cy) * d_v / self.fy
+        bg_pts = np.stack([X, Y, d_v], axis=1)
+        if len(bg_pts) < 100:
+            return candidates
+
+        # 隨機取樣加速 SVD
+        if len(bg_pts) > 2000:
+            idx = np.random.choice(len(bg_pts), 2000, replace=False)
+            bg_pts = bg_pts[idx]
+
+        centered = bg_pts - np.mean(bg_pts, axis=0)
+        _, _, vt = np.linalg.svd(centered, full_matrices=False)
+        table_normal = vt[-1]
+        norm = np.linalg.norm(table_normal)
+        if norm < 1e-6:
+            return candidates
+        table_normal /= norm
+
+        # 依 |approach · table_normal| 由大到小排（夾角由小到大）
+        def alignment(c):
+            approach = np.array(c["rotation"], dtype=float).reshape(3, 3)[:, 0]
+            return abs(np.dot(approach, table_normal))
+
+        sorted_candidates = sorted(candidates, key=alignment, reverse=True)
+        best_angle = np.degrees(np.arccos(np.clip(alignment(sorted_candidates[0]), 0.0, 1.0)))
+        print(f"   [{object_name}] 桌面法向量重排: 最佳候選夾角 {best_angle:.1f}°"
+              f"（共 {len(sorted_candidates)} 個候選）")
+        return sorted_candidates
+
     def process_anygrasp(
         self, color, depth, bbox, name, best_mask=None, mode="legacy",
         object_shape=None, target_grids=None, reasoning="", estimated_com_grid="N/A",
@@ -538,6 +595,35 @@ class AnyGraspROSClient:
             rot_mat = np.array(result['rotation'])
             stamp = rospy.Time.now()
 
+            # 解析 server 回傳的握持端像素座標 → 反投影為 3D（camera frame）
+            grip_end_3d = None
+            grip_end_px = result.get('grip_end_px')
+            if grip_end_px is not None and self.cv_depth is not None and self.fx is not None:
+                try:
+                    u, v = int(round(grip_end_px[0])), int(round(grip_end_px[1]))
+                    h_d, w_d = self.cv_depth.shape
+                    if 0 <= v < h_d and 0 <= u < w_d:
+                        d_mm = float(self.cv_depth[v, u])
+                        if 50.0 < d_mm < 2000.0:
+                            d_m = d_mm * 0.001
+                            grip_end_3d = [
+                                (u - self.cx) * d_m / self.fx,
+                                (v - self.cy) * d_m / self.fy,
+                                d_m,
+                            ]
+                            print(f"✋ 握持端 3D (camera): {[f'{c:.3f}' for c in grip_end_3d]}")
+                        else:
+                            print(f"⚠️  握持端深度無效 ({d_mm:.0f}mm)，略過 grip_end_3d")
+                except Exception as e:
+                    print(f"⚠️  grip_end_px 反投影失敗: {e}")
+
+            # 工具類物件：依桌面法向量重排候選，並以最佳者覆蓋 top-level pose
+            candidates = self._reorder_candidates_by_table_normal(
+                result.get("grasp_candidates", []), depth, best_mask, name)
+            if candidates and any(kw in name.lower() for kw in self._TOOL_NORMAL_OBJECTS):
+                tvec    = np.array(candidates[0]["translation"])
+                rot_mat = np.array(candidates[0]["rotation"], dtype=float).reshape(3, 3)
+
             grasp_meta = {
                 "frame_id": "camera_color_optical_frame",
                 "stamp": stamp.to_sec(),
@@ -552,9 +638,25 @@ class AnyGraspROSClient:
                     "anygrasp_s": anygrasp_s,
                     "server_total_s": server_total_s,
                 },
-                "grasp_candidates": result.get("grasp_candidates", []),
+                "grasp_candidates": candidates,
+                "grip_end_3d": grip_end_3d,
             }
             self.grasp_pub.publish(json.dumps(grasp_meta))
+
+            # 發布物件點雲（供 controller PCA 旋轉計算用）
+            if best_mask is not None and self.cv_depth is not None and self.fx is not None:
+                pts = self._extract_object_points_camera_frame(best_mask, self.cv_depth.copy())
+                if pts is not None:
+                    msg_dict = {
+                        "frame_id": "camera_color_optical_frame",
+                        "stamp": stamp.to_sec(),
+                        "points": pts.tolist(),
+                    }
+                    if grip_end_3d is not None:
+                        msg_dict["grip_end_3d"] = grip_end_3d
+                    self.object_points_pub.publish(json.dumps(msg_dict))
+                    grip_info = " + grip_end" if grip_end_3d else ""
+                    print(f"📦 物件點雲已發佈 ({len(pts)} 點{grip_info})")
 
             pose_msg = PoseStamped()
             pose_msg.header.frame_id = "camera_color_optical_frame"
@@ -568,7 +670,27 @@ class AnyGraspROSClient:
             pose_msg.pose.orientation.w = q[3]
             self.pose_pub.publish(pose_msg)
             print("🚀 座標已發佈至 /anygrasp/target_pose")
-            self.draw_ar_gripper(color, result)
+            ar_data = (candidates[0] if candidates and any(
+                kw in name.lower() for kw in self._TOOL_NORMAL_OBJECTS) else result)
+            self.draw_ar_gripper(color, ar_data)
+
+    def _extract_object_points_camera_frame(self, mask, depth_uint16, max_points=500):
+        """mask: H×W float32 (0/1)，depth_uint16: H×W uint16 mm
+        回傳 N×3 float64 camera frame 座標，不足 10 點時回傳 None。"""
+        ys, xs = np.where(mask > 0.5)
+        if len(xs) == 0:
+            return None
+        if len(xs) > max_points:
+            idx = np.random.choice(len(xs), max_points, replace=False)
+            xs, ys = xs[idx], ys[idx]
+        d = depth_uint16[ys, xs].astype(float) * 0.001  # mm → m
+        valid = (d > 0.05) & (d < 2.0)
+        xs, ys, d = xs[valid], ys[valid], d[valid]
+        if len(xs) < 10:
+            return None
+        X = (xs - self.cx) * d / self.fx
+        Y = (ys - self.cy) * d / self.fy
+        return np.stack([X, Y, d], axis=1)
 
     def draw_ar_gripper(self, img, res):
         """將 AR 夾爪畫在圖上，存入 self.ar_overlay_img 供主循環顯示 5 秒"""
