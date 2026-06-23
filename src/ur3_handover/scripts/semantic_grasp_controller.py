@@ -1096,7 +1096,17 @@ class SemanticGraspController:
         if fraction < 0.99:
             rospy.logwarn(f"笛卡兒路徑不全: {fraction:.2f}")
             return False
-        return self.group.execute(plan, wait=True)
+        ok = self.group.execute(plan, wait=True)
+        if not ok:
+            cur = self.group.get_current_pose().pose
+            dx = cur.position.x - wp.position.x
+            dy = cur.position.y - wp.position.y
+            dz = cur.position.z - wp.position.z
+            dist = (dx*dx + dy*dy + dz*dz) ** 0.5
+            if dist < 0.01:
+                rospy.logwarn("[p2p] Cartesian execute 回傳失敗但末端已到位 (err=%.4f m)，視為成功", dist)
+                return True
+        return ok
 
     def _plan_length(self, plan):
         """計算關節空間總位移（越小越短）"""
