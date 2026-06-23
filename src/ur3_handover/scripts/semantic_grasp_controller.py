@@ -62,6 +62,8 @@ class SemanticGraspController:
         self._phase1_timing = None       # 來自 client 的 Phase1 計時 dict
         self._phase2_start_time = None   # Phase2 開始時間 (time.perf_counter())
         self._phase2_release_done = False
+        self._planning_total_s = None    # Step A 路徑規劃總耗時（不含人為等待）
+        self._human_confirm_s = None     # Step A 人為確認等待總時間
 
         self.eef_step  = float(self._get_param("~eef_step", None, 0.02))
         self.vel_scale = float(self._get_param("~vel_scale", None, 0.10))
@@ -1740,25 +1742,34 @@ class SemanticGraspController:
                 self._phase2_start_time = None
                 self._phase2_release_done = False
                 self._phase1_timing = None
+                self._planning_total_s = None
+                self._human_confirm_s = None
         else:
             rospy.logerr("[p2p] 無法到達待機點，請手動確認安全")
 
     def _log_combined_timing_summary(self, phase2_total_s):
         p1 = self._phase1_timing or {}
         client_total_s = p1.get("client_total_s")
+        planning_s = self._planning_total_s or 0.0
+        confirm_s  = self._human_confirm_s  or 0.0
         rospy.loginfo("======== 任務時間總結 ========")
         if client_total_s is not None:
-            rospy.loginfo("  Phase1 感知總時間: %.2f s", client_total_s)
+            inference_total_s = client_total_s + planning_s
+            rospy.loginfo("  推論總時間: %.2f s", inference_total_s)
+            rospy.loginfo("    - Server 端推論: %.2f s", client_total_s)
             if p1.get("gemini_s") is not None:
-                rospy.loginfo("    - Gemini 回應時間: %.2f s", p1["gemini_s"])
+                rospy.loginfo("      - Gemini 回應: %.2f s", p1["gemini_s"])
             if p1.get("anygrasp_s") is not None:
-                rospy.loginfo("    - Server AnyGrasp 模型推論時間: %.2f s", p1["anygrasp_s"])
+                rospy.loginfo("      - AnyGrasp 推論: %.2f s", p1["anygrasp_s"])
+            rospy.loginfo("    - 路徑規劃: %.2f s", planning_s)
         else:
-            rospy.loginfo("  Phase1 感知總時間: N/A（未收到計時資料）")
-            client_total_s = 0.0
+            inference_total_s = planning_s
+            rospy.loginfo("  推論總時間: %.2f s（無 server 計時）", inference_total_s)
+            rospy.loginfo("    - 路徑規劃: %.2f s", planning_s)
+        rospy.loginfo("  （人為確認等待: %.2f s，不計入總時間）", confirm_s)
         rospy.loginfo("  Phase2 抓取執行總時間: %.2f s", phase2_total_s)
         rospy.loginfo("  ---------------------------")
-        rospy.loginfo("  總計（Phase1+Phase2): %.2f s", client_total_s + phase2_total_s)
+        rospy.loginfo("  總計（推論+執行）: %.2f s", inference_total_s + phase2_total_s)
         rospy.loginfo("================================")
 
     def _prompt_ready(self):
@@ -1800,6 +1811,8 @@ class SemanticGraspController:
         plan = None
         ps_grasp = None
         grasp_info = None
+        self._planning_total_s = 0.0
+        self._human_confirm_s = 0.0
         for idx, ps_t in enumerate(all_targets):
             ps_grasp_t, ps_pre_t, grasp_info_t = self.build_robot_grasp_poses(
                 ps_t, final_insert_depth)
@@ -1823,12 +1836,15 @@ class SemanticGraspController:
                               idx, *grasp_info_t["final_grasp_xyz"])
 
             while True:
+                _t0 = time.perf_counter()
                 success, plan_t = self.joint_plan_execute(
                     ps_pre_t, f"Pre-Grasp #{idx}", execute=False)
+                self._planning_total_s += time.perf_counter() - _t0
                 if not success:
                     rospy.logwarn("[p2p] Pre-Grasp 候選 #%d 規劃失敗，嘗試下一個", idx)
                     break  # 下一個候選
 
+                _t1 = time.perf_counter()
                 try:
                     print("\n==================================================")
                     ans = input(f"⚠️ [安全鎖] 候選 #{idx} 軌跡已顯示在 RViz！\n"
@@ -1836,6 +1852,7 @@ class SemanticGraspController:
                     print("==================================================\n")
                 except EOFError:
                     ans = ""
+                self._human_confirm_s += time.perf_counter() - _t1
 
                 if ans.lower() == 'n':
                     return
