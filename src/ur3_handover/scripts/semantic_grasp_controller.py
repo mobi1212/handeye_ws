@@ -49,7 +49,6 @@ class SemanticGraspController:
         self.pca_strategy = str(self._get_param("~pca_strategy", None, "functional_end"))
         self.pca_min_angle_deg = float(self._get_param("~pca_min_angle_deg", None, 15.0))
         self._latest_object_points_raw = None
-        self.grasp_plan_max_retry = int(self._get_param("~grasp_plan_max_retry", None, 3))
         # 側面抓取自動轉俯抓
         self.force_top_down_grasp       = bool(self._get_param("~force_top_down_grasp", None, False))
         self.top_down_grasp_threshold   = float(self._get_param("~top_down_grasp_threshold", None, 0.5))
@@ -391,22 +390,20 @@ class SemanticGraspController:
                       "server" if grip_end_3d_base is not None else "geometric")
         return angle_deg
 
-    def _get_reachable_candidates(self, candidates, frame_id):
-        """IK 可達性篩選（使用實體手臂當前關節狀態）：
-        對每個候選算出 pre-grasp pose 並呼叫 IK service，
-        回傳所有 IK 有解的候選 list（保持 AnyGrasp 分數排序）。
-        IK service 不可用或 TF 失敗時回傳空 list。"""
+    def _select_reachable_candidate(self, candidates, frame_id):
+        """IK 可達性篩選：對每個候選算出 pre-grasp pose 並呼叫 IK service，
+        回傳第一個 IK 有解的候選；全部無解或 IK service 不可用時回傳 None。"""
         candidates = candidates[:self.grasp_candidate_topk]
         if self.ik_srv is None:
             rospy.logwarn("[p2p] IK service 不可用，跳過候選可達性篩選")
-            return []
+            return None
 
         try:
             tf_cam_to_base = self.tfbuf.lookup_transform(
                 self.base_frame, frame_id, rospy.Time(0), rospy.Duration(1.0))
         except Exception as e:
-            rospy.logwarn("[p2p] 候選可達性篩選：TF 查詢失敗 (%s)，跳過 IK 篩選", e)
-            return []
+            rospy.logwarn("[p2p] 候選可達性篩選：TF 查詢失敗 (%s)，使用最高分候選", e)
+            return None
 
         tr = tf_cam_to_base.transform.translation
         T_cam_to_base = quaternion_matrix([
@@ -417,7 +414,6 @@ class SemanticGraspController:
         ])
         T_cam_to_base[:3, 3] = [tr.x, tr.y, tr.z]
 
-        reachable = []
         for i, c in enumerate(candidates):
             rot_cam = np.array(c["rotation"], dtype=float).reshape(3, 3)
             T_grasp_cam = np.eye(4)
@@ -441,69 +437,14 @@ class SemanticGraspController:
             ps_ref.pose.orientation.w = q_mapped[3]
 
             _, ps_pre, _ = self.build_robot_grasp_poses(ps_ref, self.grasp_depth)
-            if self.solve_nearest_ik(ps_pre) is not None:
-                rospy.loginfo("[p2p] 候選 #%d (score=%.4f) IK 可達", i, float(c["score"]))
-                reachable.append(c)
-            else:
-                rospy.loginfo("[p2p] 候選 #%d (score=%.4f) IK 無解，排除", i, float(c["score"]))
+            ik_result = self.solve_nearest_ik(ps_pre)
+            if ik_result is not None:
+                rospy.loginfo("[p2p] 候選 #%d (score=%.4f) IK 可達，採用", i, float(c["score"]))
+                return c
+            rospy.loginfo("[p2p] 候選 #%d (score=%.4f) IK 無解，跳過", i, float(c["score"]))
 
-        if not reachable:
-            rospy.logwarn("[p2p] 所有 %d 個候選 IK 均無解", len(candidates))
-        else:
-            rospy.loginfo("[p2p] IK 篩選完成：%d / %d 個可達，取前 %d 個做路徑規劃",
-                          len(reachable), len(candidates), self.grasp_plan_max_retry)
-        return reachable
-
-    def _select_reachable_candidate(self, candidates, frame_id):
-        """向後相容包裝：回傳第一個 IK 可達候選或 None。"""
-        r = self._get_reachable_candidates(candidates, frame_id)
-        return r[0] if r else None
-
-    def _resolve_candidate_to_base(self, candidate, T_cam_to_base_4x4, camera_pos):
-        """camera frame 候選 dict → 完整處理後的 base_link PoseStamped。
-        複用已計算的 T_cam_to_base_4x4 (4x4 ndarray) 和 camera_pos (ndarray shape(3,))。
-        套用與 _process_target_pose 相同的方向處理流程。"""
-        rot_cam = np.array(candidate["rotation"], dtype=float).reshape(3, 3)
-        t_cam = np.array(candidate["translation"], dtype=float)
-        T_grasp_cam = np.eye(4)
-        T_grasp_cam[:3, :3] = rot_cam
-        T_grasp_cam[:3, 3] = t_cam
-        T_grasp_base = T_cam_to_base_4x4 @ T_grasp_cam
-
-        ps = PoseStamped()
-        ps.header.frame_id = self.base_frame
-        ps.header.stamp = rospy.Time.now()
-        ps.pose.position.x, ps.pose.position.y, ps.pose.position.z = T_grasp_base[:3, 3]
-        q_orig = quaternion_from_matrix(T_grasp_base)
-
-        object_surface = T_grasp_base[:3, 3]
-        if self.prefer_camera_facing_side:
-            q_final, _ = self.select_camera_facing_orientation(q_orig, object_surface, camera_pos)
-        else:
-            q_final = quaternion_multiply(q_orig, quaternion_from_euler(0, -math.pi / 2, 0))
-
-        ps.pose.orientation.x, ps.pose.orientation.y, \
-            ps.pose.orientation.z, ps.pose.orientation.w = q_final
-
-        # 倒立修正
-        ee_z = self.get_ee_z_axis_in_base(ps)
-        if ee_z[2] > 0.7:
-            q_fix = quaternion_from_euler(math.pi, 0, 0)
-            q_safe = quaternion_multiply(q_final, q_fix)
-            ps.pose.orientation.x, ps.pose.orientation.y, \
-                ps.pose.orientation.z, ps.pose.orientation.w = q_safe
-
-        # force_top_down（若啟用）
-        ee_z_final = self.get_ee_z_axis_in_base(ps)
-        if self.force_top_down_grasp and abs(ee_z_final[2]) < self.top_down_grasp_threshold:
-            _, _, yaw = euler_from_quaternion([
-                ps.pose.orientation.x, ps.pose.orientation.y,
-                ps.pose.orientation.z, ps.pose.orientation.w])
-            q_td = quaternion_from_euler(math.pi, 0.0, yaw)
-            ps.pose.orientation.x, ps.pose.orientation.y, \
-                ps.pose.orientation.z, ps.pose.orientation.w = q_td
-
-        return ps
+        rospy.logwarn("[p2p] 所有 %d 個候選 IK 均無解，退回最高分候選", len(candidates))
+        return None
 
     def cb_anygrasp_grasp(self, msg: String):
         try:
@@ -516,16 +457,12 @@ class SemanticGraspController:
 
         candidates = grasp.get("grasp_candidates", [])
         frame_id   = grasp.get("frame_id", "camera_color_optical_frame")
-        if candidates:
-            reachable = self._get_reachable_candidates(candidates, frame_id)
-            if reachable:
-                grasp = {**grasp, **reachable[0]}   # 最高分可達候選作為主要姿態
-                grasp["_fallback_candidates"] = reachable[1:]  # 備選（已依分數排序）
+        if len(candidates) > 1:
+            selected = self._select_reachable_candidate(candidates, frame_id)
+            if selected is not None:
+                grasp = {**grasp, **selected}
                 rospy.loginfo(
-                    "[p2p] 採用可達候選 #0 score=%.4f，共 %d 個可達備選供路徑規劃重試",
-                    float(grasp.get("score", 0.0)), len(reachable) - 1)
-            else:
-                rospy.logwarn("[p2p] 無 IK 可達候選，退回最高分（路徑規劃可能失敗）")
+                    "[p2p] 採用可達候選：score=%.4f", float(grasp.get("score", 0.0)))
 
         required_keys = ("translation", "rotation")
         missing = [key for key in required_keys if key not in grasp]
@@ -655,27 +592,11 @@ class SemanticGraspController:
             if server_depth is not None:
                 rospy.loginfo("[p2p] 收到 server grasp depth = %.3f", server_depth)
 
-        # 建備選候選的 base_link pose（供 Pre-Grasp 規劃失敗時重試用）
-        fallback_targets = []
-        if grasp_meta is not None:
-            tr = T.transform.translation
-            T_cam_to_base_4x4 = quaternion_matrix([
-                T.transform.rotation.x, T.transform.rotation.y,
-                T.transform.rotation.z, T.transform.rotation.w])
-            T_cam_to_base_4x4[:3, 3] = [tr.x, tr.y, tr.z]
-            for c in grasp_meta.get("_fallback_candidates", [])[:self.grasp_plan_max_retry - 1]:
-                try:
-                    ps_fb = self._resolve_candidate_to_base(c, T_cam_to_base_4x4, camera_pos)
-                    fallback_targets.append(ps_fb)
-                except Exception as e:
-                    rospy.logwarn("[p2p] 備選候選轉換失敗，跳過: %s", e)
-
         final_insert_depth = self.resolve_final_insert_depth(server_depth)
         self.run_once(
             ps_base,
             final_insert_depth=final_insert_depth,
-            server_depth=server_depth,
-            fallback_targets=fallback_targets)
+            server_depth=server_depth)
 
     def _cb_go_home(self, msg):
         rospy.loginfo("[p2p] 收到回待機點指令...")
@@ -845,7 +766,6 @@ class SemanticGraspController:
         self.pca_rotation_enabled = bool(cfg.get("pca_rotation_enabled", self.pca_rotation_enabled))
         self.pca_strategy = str(cfg.get("pca_strategy", self.pca_strategy))
         self.pca_min_angle_deg = float(cfg.get("pca_min_angle_deg", self.pca_min_angle_deg))
-        self.grasp_plan_max_retry = int(cfg.get("grasp_plan_max_retry", self.grasp_plan_max_retry))
         self._handover_config_mtime = mtime
         rospy.loginfo(
             "[p2p] 已重載 handover config: fine_adjust=%s tracking=%s default_object=%s keepout=%.3f dist=%.3f hand_range=[%.3f, %.3f] max_adjust=%.3f z=[%.3f, %.3f] safety_markers=%s timeout=%.1f grasp_depth=%.3f grip_force=%d",
@@ -1786,86 +1706,59 @@ class SemanticGraspController:
     # ------------------------------------------------------------------ #
     #  核心流程                                                             #
     # ------------------------------------------------------------------ #
-    def _try_pregrasp_candidates(self, ps_targets, final_insert_depth):
-        """依序嘗試每個候選的 Pre-Grasp 路徑規劃 + 使用者確認。
-        第一個規劃成功且使用者確認的，回傳 (plan, ps_grasp, grasp_info)；
-        全部規劃失敗或使用者取消，回傳 None。"""
-        for i, ps_t in enumerate(ps_targets[:self.grasp_plan_max_retry]):
-            ps_grasp, ps_pre, grasp_info = self.build_robot_grasp_poses(ps_t, final_insert_depth)
-            if i > 0:
-                rospy.logwarn(
-                    "[p2p] Pre-Grasp 嘗試備選候選 #%d "
-                    "grasp=(%.3f, %.3f, %.3f) pre=(%.3f, %.3f, %.3f)",
-                    i,
-                    *grasp_info["final_grasp_xyz"],
-                    *grasp_info["pregrasp_xyz"])
-
-            while True:  # 同一候選的「使用者按 r 重新規劃」迴圈
-                success, plan = self.joint_plan_execute(ps_pre, "Pre-Grasp", execute=False)
-                if not success:
-                    rospy.logwarn("[p2p] Pre-Grasp 候選 #%d 規劃失敗，嘗試下一個", i)
-                    break  # 跳到下一個候選
-
-                try:
-                    print("\n==================================================")
-                    ans = input("⚠️ [安全鎖] 軌跡已顯示在 RViz！\n"
-                                "  [Enter] 執行  |  [r] 重新規劃  |  [n] 取消：")
-                    print("==================================================\n")
-                except EOFError:
-                    ans = ""
-
-                if ans.lower() == 'n':
-                    return None   # 使用者中止所有重試
-                elif ans.lower() == 'r':
-                    rospy.loginfo("[p2p] 重新規劃同一抓取姿態...")
-                    continue
-                else:
-                    return plan, ps_grasp, grasp_info  # 成功，使用者確認執行
-
-        rospy.logwarn("[p2p] 所有 %d 個候選 Pre-Grasp 均規劃失敗", len(ps_targets))
-        return None
-
-    def run_once(self, ps_target, final_insert_depth=None, server_depth=None,
-                 fallback_targets=None):
+    def run_once(self, ps_target, final_insert_depth=None, server_depth=None):
         try:
             self._grasp_and_place(
                 ps_target,
                 final_insert_depth=final_insert_depth,
-                server_depth=server_depth,
-                fallback_targets=fallback_targets or [])
+                server_depth=server_depth)
         except Exception as e:
             rospy.logerr("[p2p] 抓取流程未捕捉例外: %s", e)
             rospy.logerr("%s", traceback.format_exc())
         finally:
             self._prompt_ready()
 
-    def _grasp_and_place(self, ps_target, final_insert_depth=None, server_depth=None,
-                         fallback_targets=None):
+    def _grasp_and_place(self, ps_target, final_insert_depth=None, server_depth=None):
         self._reset_handover_command_state()
         final_insert_depth = (
             self.grasp_depth if final_insert_depth is None else float(final_insert_depth))
+        ps_grasp, ps_pre, grasp_info = self.build_robot_grasp_poses(
+            ps_target, final_insert_depth)
+        ee_z = grasp_info["ee_z"]
+        grasp_xyz = grasp_info["final_grasp_xyz"]
+        self._active_handover_orientation = ps_grasp.pose.orientation
 
-        # 記錄主要候選的幾何資訊（供 log 用）
-        _, _, _pri_info = self.build_robot_grasp_poses(ps_target, final_insert_depth)
-        rospy.loginfo("[p2p] grasp_ref_xyz   = (%.3f, %.3f, %.3f)", *_pri_info["grasp_ref_xyz"])
-        rospy.loginfo("[p2p] ee_z            = (%.3f, %.3f, %.3f)", *_pri_info["ee_z"])
+        rospy.loginfo("[p2p] grasp_ref_xyz   = (%.3f, %.3f, %.3f)", *grasp_info["grasp_ref_xyz"])
+        rospy.loginfo("[p2p] ee_z            = (%.3f, %.3f, %.3f)", *ee_z)
         if server_depth is not None:
             rospy.loginfo("[p2p] server_depth    = %.3f", server_depth)
         rospy.loginfo(
             "[p2p] final_insert_depth = %.3f, tcp_offset = %.3f, approach_dist = %.3f",
-            _pri_info["final_insert_depth"], self.tcp_offset, self.approach_dist)
-        rospy.loginfo("[p2p] final_grasp_xyz = (%.3f, %.3f, %.3f)", *_pri_info["final_grasp_xyz"])
-        rospy.loginfo("[p2p] pregrasp_xyz    = (%.3f, %.3f, %.3f)", *_pri_info["pregrasp_xyz"])
+            grasp_info["final_insert_depth"], self.tcp_offset, self.approach_dist)
+        rospy.loginfo("[p2p] final_grasp_xyz = (%.3f, %.3f, %.3f)", *grasp_info["final_grasp_xyz"])
+        rospy.loginfo("[p2p] pregrasp_xyz    = (%.3f, %.3f, %.3f)", *grasp_info["pregrasp_xyz"])
 
-        # ── 動作 A：Pre-Grasp（多候選規劃重試 → 確認迴圈）─────────────── #
-        all_targets = [ps_target] + list(fallback_targets or [])
-        result = self._try_pregrasp_candidates(all_targets, final_insert_depth)
-        if result is None:
-            return
-        plan, ps_grasp, grasp_info = result
-        ee_z = grasp_info["ee_z"]
-        grasp_xyz = grasp_info["final_grasp_xyz"]
-        self._active_handover_orientation = ps_grasp.pose.orientation
+        # ── 動作 A：Pre-Grasp（規劃 → 確認迴圈）────────────────────────── #
+        while True:
+            success, plan = self.joint_plan_execute(ps_pre, "Pre-Grasp", execute=False)
+            if not success:
+                return
+
+            try:
+                print("\n==================================================")
+                ans = input("⚠️ [安全鎖] 軌跡已顯示在 RViz！\n"
+                            "  [Enter] 執行  |  [r] 重新規劃  |  [n] 取消：")
+                print("==================================================\n")
+            except EOFError:
+                ans = ""
+
+            if ans.lower() == 'n':
+                return
+            elif ans.lower() == 'r':
+                rospy.loginfo("[p2p] 重新規劃同一抓取姿態...")
+                continue
+            else:
+                break
 
         self._phase2_start_time = time.perf_counter()
         if not self.group.execute(plan, wait=True):
