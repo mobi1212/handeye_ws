@@ -26,7 +26,7 @@ from std_msgs.msg import String
 # from cv_bridge import CvBridge, CvBridgeError
 from tf.transformations import quaternion_from_matrix
 
-ZMQ_RECV_TIMEOUT_MS = 60000  # 30 秒無回應則放棄
+ZMQ_RECV_TIMEOUT_MS = 120000  # 30 秒無回應則放棄
 
 class AnyGraspROSClient:
     def __init__(self):
@@ -591,9 +591,13 @@ class AnyGraspROSClient:
                     "svd_mask": cached_svd_mask if cached_svd_mask is not None else cached_mask,
                 }
                 print("💾 已快取本次語意結果，之後可按 [s] 只重算 AnyGrasp。")
+                if cached_mask is not None:
+                    _effective_mask = cached_mask
             tvec = np.array(result['translation'])
             rot_mat = np.array(result['rotation'])
             stamp = rospy.Time.now()
+            # server 回傳的精確 mask（VLM 模式）優先於 client 傳入的 best_mask
+            _effective_mask = best_mask
 
             # 解析 server 回傳的握持端像素座標 → 反投影為 3D（camera frame）
             grip_end_3d = None
@@ -644,8 +648,9 @@ class AnyGraspROSClient:
             self.grasp_pub.publish(json.dumps(grasp_meta))
 
             # 發布物件點雲（供 controller PCA 旋轉計算用）
-            if best_mask is not None and self.cv_depth is not None and self.fx is not None:
-                pts = self._extract_object_points_camera_frame(best_mask, self.cv_depth.copy())
+            # _effective_mask = server 回傳 mask（VLM 第一次呼叫）或 best_mask（快取/ROI 模式）
+            if _effective_mask is not None and self.cv_depth is not None and self.fx is not None:
+                pts = self._extract_object_points_camera_frame(_effective_mask, self.cv_depth.copy())
                 if pts is not None:
                     msg_dict = {
                         "frame_id": "camera_color_optical_frame",
