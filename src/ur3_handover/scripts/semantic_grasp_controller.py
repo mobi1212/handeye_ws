@@ -13,7 +13,7 @@ import yaml
 # 確保從 scripts 目錄直接載入，避免 catkin relay exec() 的 import 問題
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
 import rospy
-from geometry_msgs.msg import Point, PoseStamped
+from geometry_msgs.msg import Point, PoseStamped, Quaternion
 from std_msgs.msg import String
 from visualization_msgs.msg import Marker, MarkerArray
 from tf.transformations import quaternion_matrix, quaternion_multiply, quaternion_from_euler, quaternion_from_matrix, euler_from_quaternion
