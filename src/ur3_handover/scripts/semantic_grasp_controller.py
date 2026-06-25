@@ -1922,6 +1922,7 @@ class SemanticGraspController:
 
         # ── 動作 D.5：PCA 旋轉（合入交接姿態，Step E 一次到位）────────────── #
         # pca_rotation_enabled=false (預設) → 整段 no-op，不影響現有流程
+        _grasp_orientation_pre_pca = self._active_handover_orientation  # 備份：無 PCA 的原始抓取方向
         if self.pca_rotation_enabled and self._latest_object_points_raw is not None:
             raw = self._latest_object_points_raw
             pts_base = self._transform_points_to_base(raw["points"], raw["frame_id"])
@@ -1977,6 +1978,19 @@ class SemanticGraspController:
             ps_handover_entry.pose.position.y,
             ps_handover_entry.pose.position.z)
         ok, _ = self.joint_plan_execute(ps_handover_entry, target_label)
+
+        # ── Fallback 1：去掉 PCA 旋轉，用原始抓取方向重試 ───────────────── #
+        if not ok and self.handover_fallback_orientation \
+                and self._active_handover_orientation is not None \
+                and _grasp_orientation_pre_pca is not self._active_handover_orientation:
+            rospy.logwarn("[p2p] %s PCA 旋轉方向規劃失敗，改用原始抓取方向重試...", target_label)
+            self._active_handover_orientation = _grasp_orientation_pre_pca
+            ps_handover_entry, handover_entry_object_xyz, used_zone_entry = \
+                self.make_handover_entry_pose(
+                    lift_pose, orientation=self._active_handover_orientation)
+            ok, _ = self.joint_plan_execute(ps_handover_entry, target_label + "_no_pca")
+
+        # ── Fallback 2：改垂直俯抓方向，原地重新定向再重試 ──────────────── #
         if not ok and self.handover_fallback_orientation \
                 and self._active_handover_orientation is not None:
             rospy.logwarn(
