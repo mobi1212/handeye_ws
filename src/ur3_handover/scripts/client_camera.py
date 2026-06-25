@@ -569,6 +569,7 @@ class AnyGraspROSClient:
                 print(f"   target_grids: {result.get('target_grids')}")
             if result.get('object_shape'):
                 print(f"   object_shape: {result.get('object_shape')}")
+            _effective_mask = best_mask   # 預設用 client mask；server mask 有回傳時覆蓋
             if result.get('mask') is not None:
                 cached_mask = None
                 cached_svd_mask = None
@@ -596,8 +597,6 @@ class AnyGraspROSClient:
             tvec = np.array(result['translation'])
             rot_mat = np.array(result['rotation'])
             stamp = rospy.Time.now()
-            # server 回傳的精確 mask（VLM 模式）優先於 client 傳入的 best_mask
-            _effective_mask = best_mask
 
             # 解析 server 回傳的握持端像素座標 → 反投影為 3D（camera frame）
             grip_end_3d = None
