@@ -1888,7 +1888,15 @@ class SemanticGraspController:
 
         self._phase2_start_time = time.perf_counter()
         if not self.group.execute(plan, wait=True):
-            rospy.logerr("[p2p] Pre-Grasp 執行失敗"); return
+            cur = self.group.get_current_pose().pose
+            dx = cur.position.x - ps_pre.pose.position.x
+            dy = cur.position.y - ps_pre.pose.position.y
+            dz = cur.position.z - ps_pre.pose.position.z
+            dist = (dx*dx + dy*dy + dz*dz) ** 0.5
+            if dist < 0.01:
+                rospy.logwarn("[p2p] Pre-Grasp execute 回傳失敗但末端已到位 (err=%.4f m)，視為成功", dist)
+            else:
+                rospy.logerr("[p2p] Pre-Grasp 執行失敗"); return
         self.group.stop()
 
         # ── 動作 B：Cartesian 前進至 Grasp ──────────────────────────────── #
