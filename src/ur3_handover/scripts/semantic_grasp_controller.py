@@ -1948,10 +1948,22 @@ class SemanticGraspController:
                              lift_pose.pose.orientation.z, lift_pose.pose.orientation.w]
                     q_rot_world = quaternion_from_euler(0, 0, math.radians(angle_deg))
                     q_new = quaternion_multiply(q_rot_world, q_cur)  # 左乘=繞世界 Z 軸
-                    self._active_handover_orientation = Quaternion(
-                        x=q_new[0], y=q_new[1], z=q_new[2], w=q_new[3])
-                    rospy.loginfo("[pca] 旋轉 %.1f° 併入交接姿態（繞世界 Z，動作 E 一次到位）",
-                                  angle_deg)
+                    q_new_quat = Quaternion(x=q_new[0], y=q_new[1], z=q_new[2], w=q_new[3])
+                    self._active_handover_orientation = q_new_quat
+
+                    # 原地旋轉：同一個 tool0 位置換新方向，讓 Step E 只需負責位移
+                    ps_rotated = self.make_pose_stamped(
+                        [lift_pose.pose.position.x,
+                         lift_pose.pose.position.y,
+                         lift_pose.pose.position.z],
+                        q_new_quat)
+                    rospy.loginfo("[pca] 原地旋轉 %.1f°（繞世界 Z）...", angle_deg)
+                    ok_rot, _ = self.joint_plan_execute(ps_rotated, "pca_rotate_at_lift")
+                    if ok_rot:
+                        lift_pose = ps_rotated
+                        rospy.loginfo("[pca] 原地旋轉完成")
+                    else:
+                        rospy.logwarn("[pca] 原地旋轉規劃失敗，旋轉將在 Step E 合併執行")
                 else:
                     rospy.loginfo("[pca] 角度 %.1f° < 閾值 %.1f°，跳過旋轉",
                                   angle_deg, self.pca_min_angle_deg)
