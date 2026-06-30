@@ -756,6 +756,7 @@ class VLMServer:
             "depth": float(best_grasp.depth),
             "translation": best_grasp.translation.tolist(),
             "rotation": best_grasp.rotation_matrix.tolist(),
+            "from_thickened_cloud": pc_meta["densify_region"] is not None,
         }
         self.log_info(
             f"   最佳抓點: score={result['score']:.4f}, width={result['width']:.4f}, "

@@ -67,21 +67,25 @@ ngrok tcp 5555
 **手動啟動（前置：相機和手臂需先啟動 T1、T2、T3）：**
 **[T1] 相機：**
 ```bash
+use_hy
 roslaunch realsense2_camera rs_camera.launch align_depth:=true
 ```
 
 **[T2] 手臂驅動：**
 ```bash
+use_hy
 roslaunch ur_robot_driver ur3_bringup.launch robot_ip:=192.168.86.7
 ```
 
 **[T3] MoveIt：**
 ```bash
+use_hy
 roslaunch ur3_moveit_config moveit_planning_execution.launch limited:=true
 ```
 
 **[標定終端機] 啟動標定節點：**
 ```bash
+use_hy
 roslaunch easy_handeye ur3_eye_to_hand_calibration.launch robot_ip:=192.168.86.7
 ```
 
@@ -105,19 +109,10 @@ cat ~/.ros/easy_handeye/ur3_realsense_handeyecalibration_eye_on_base.yaml
 ---
 
 ## 三、系統核心啟動（標定完成後，依序開）
-
-> `start_grasp.sh` 目前停用；以下手動流程為正式做法。
-
 **手動啟動（各節點分開開時參考）：**
 
-**[T4] RViz（安全確認用）：**
-```bash
-rosrun rviz rviz -d /home/weilun/handeye_ws/anygrasp_debug.rviz
-```
 
-確認 MotionPlanning 面板已開啟，勾選 `Show Trail`。
-
-**[T5] 手眼外參 TF：**
+**[T4] 手眼外參 TF：**
 ```bash
 roslaunch easy_handeye publish.launch \
   eye_on_hand:=false \
@@ -126,6 +121,16 @@ roslaunch easy_handeye publish.launch \
   tracking_base_frame:=camera_color_optical_frame \
   calibration_file:=$HOME/.ros/easy_handeye/ur3_realsense_handeyecalibration_eye_on_base.yaml
 ```
+
+
+
+**[T5] RViz（安全確認用）：**
+```bash
+rosrun rviz rviz -d /home/weilun/handeye_ws/anygrasp_debug.rviz
+```
+
+確認 MotionPlanning 面板已開啟，勾選 `Show Trail`。
+
 
 ---
 
@@ -140,16 +145,9 @@ python3 server_anygrasp.py --debug --save
 
 確認顯示：`伺服器已上線...`
 
-**[T7] AI 大腦節點（brain_node）：**
+**[T7] 機械臂控制節點：**
 ```bash
-conda activate grasp-py310
-rosrun ur3_handover brain_node.py
-```
-
-確認顯示：`Brain node ready, waiting for /system/trigger_llm ...`
-
-**[T8] 機械臂控制節點：**
-```bash
+use_hy
 conda activate anygrasp
 cd ~/handeye_ws
 rosrun ur3_handover semantic_grasp_controller.py
@@ -157,7 +155,7 @@ rosrun ur3_handover semantic_grasp_controller.py
 
 確認顯示：`啟動完成，等待目標姿態...`
 
-**[T9] 視覺前端：**
+**[T8] 視覺前端：**
 ```bash
 conda activate anygrasp
 cd ~/handeye_ws/src/ur3_handover/scripts
@@ -166,15 +164,16 @@ python3 client_camera.py
 
 相機畫面彈出，左側即時畫面，右側抓取姿態預覽。
 
-**[T10] 交接感知節點（handover_perception）：**
+**[T9] 交接感知節點（handover_perception）：**
 ```bash
+use_hy
 cd ~/handeye_ws
 source devel/setup.bash
 rosrun ur3_handover handover_perception.py
 ```
 
 > `handover_perception.py` 請直接用系統 Python 執行，不要在 conda 環境下啟動。
-> `semantic_grasp_controller.py` 目前改回純力矩釋放，不再需要手動送 `release` 指令。
+> `semantic_grasp_controller.py` 目前改需要手動送 `release` 指令。
 
 ---
 

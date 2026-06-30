@@ -654,6 +654,9 @@ class SemanticGraspController:
                 rospy.loginfo("[p2p] 收到 server grasp depth = %.3f", server_depth)
 
         final_insert_depth = self.resolve_final_insert_depth(server_depth)
+        if grasp_meta is not None and grasp_meta.get("from_thickened_cloud"):
+            final_insert_depth += 0.02
+            rospy.loginfo("[p2p] 點雲已加厚，grasp_depth +2cm → %.3f", final_insert_depth)
         fallback_targets = []
         if grasp_meta is not None:
             src_frame = grasp_meta.get("frame_id", "camera_color_optical_frame")
@@ -1845,6 +1848,8 @@ class SemanticGraspController:
                               "(%.3f, %.3f, %.3f)...",
                               idx, *grasp_info_t["final_grasp_xyz"])
 
+            total_n = len(all_targets)
+            candidate_k = idx + 1
             while True:
                 _t0 = time.perf_counter()
                 success, plan_t = self.joint_plan_execute(
@@ -1854,10 +1859,16 @@ class SemanticGraspController:
                     rospy.logwarn("[p2p] Pre-Grasp 候選 #%d 規劃失敗，嘗試下一個", idx)
                     break  # 下一個候選
 
+                plan_len = self._plan_length(plan_t)
+                if plan_len > 15.0:
+                    rospy.logwarn("[p2p] 候選 %d-%d 路徑過長 (%.2f rad > 15 rad)，自動重新規劃",
+                                  total_n, candidate_k, plan_len)
+                    continue
+
                 _t1 = time.perf_counter()
                 try:
                     print("\n==================================================")
-                    ans = input(f"⚠️ [安全鎖] 候選 #{idx} 軌跡已顯示在 RViz！\n"
+                    ans = input(f"⚠️ [安全鎖] 候選 {total_n}-{candidate_k} 軌跡已顯示在 RViz！\n"
                                 "  [Enter] 執行  |  [r] 重新規劃  |  [n] 取消：")
                     print("==================================================\n")
                 except EOFError:
@@ -1867,9 +1878,11 @@ class SemanticGraspController:
                 if ans.lower() == 'n':
                     return
                 elif ans.lower() == 'r':
-                    rospy.loginfo("[p2p] 重新規劃候選 #%d...", idx)
+                    rospy.loginfo("[p2p] 重新規劃候選 %d-%d...", total_n, candidate_k)
                     continue
                 else:
+                    rospy.loginfo("[p2p] 候選規劃成功 %d-%d (%.2f rad)",
+                                  total_n, candidate_k, plan_len)
                     plan = plan_t
                     ps_grasp = ps_grasp_t
                     grasp_info = grasp_info_t

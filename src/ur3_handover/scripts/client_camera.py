@@ -565,6 +565,7 @@ class AnyGraspROSClient:
                 f"server 總計: {f'{server_total_s:.2f}s' if server_total_s is not None else 'N/A'}"
             )
             print(f"🎯 獲得 6D 座標，分數: {result['score']:.4f}")
+            print(f"   點雲加厚: {'是' if result.get('from_thickened_cloud') else '否'}")
             if result.get('target_grids'):
                 print(f"   target_grids: {result.get('target_grids')}")
             if result.get('object_shape'):
@@ -635,6 +636,7 @@ class AnyGraspROSClient:
                 "score": float(result.get('score', 0.0)),
                 "width": float(result.get('width', 0.0)),
                 "depth": float(result.get('depth', 0.0)),
+                "from_thickened_cloud": bool(result.get("from_thickened_cloud", False)),
                 "timing": {
                     "client_total_s": client_total_s,
                     "gemini_s": gemini_s,
