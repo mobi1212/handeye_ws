@@ -218,6 +218,13 @@ class SemanticGraspController:
         self._abort_requested = False
         self._release_requested = False
         self._active_handover_orientation = None
+        # 交接物件姿態 3D 誤差指標狀態
+        self._pca_axis_at_grasp = None            # np (3,) 完整 3D 單位向量, base frame
+        self._grasp_orientation = None            # geometry_msgs/Quaternion, PCA 前的抓取方向
+        self._observed_handover_axis = None       # np (3,) camera frame, 由 topic 填入
+        self._observed_handover_frame = None      # str, 觀測軸的座標系
+        self._observed_handover_eig_ratio = None  # float, λ1/λ2 主軸明確度
+        self._handover_orientation_error_deg = None
         self.table_collision_enabled = bool(self._get_param("~table_collision_enabled", None, True))
         self.table_collision_name = self._get_param("~table_collision_name", None, "safety_table")
         self.table_collision_size = tuple(float(v) for v in self._get_param(
@@ -279,6 +286,14 @@ class SemanticGraspController:
         self.safety_marker_pub = rospy.Publisher(
             self.safety_marker_topic, MarkerArray, queue_size=1, latch=True)
 
+        # 交接物件姿態 3D 誤差指標：到位時請求 server 重觀測物件 PCA 主軸
+        self.handover_pca_request_pub = rospy.Publisher(
+            '/handover/request_pca', String, queue_size=1)
+        rospy.Subscriber('/handover/observed_pca', String,
+                         self._cb_observed_handover_pca, queue_size=1)
+        self.handover_pca_timeout_s = self._get_param(
+            "~handover_pca_timeout_s", None, 5.0)
+
         rospy.loginfo("[p2p] 啟動完成，等待目標姿態...")
         rospy.loginfo("[p2p] 隨時回待機點: rostopic pub /semantic_grasp/go_home std_msgs/String 'go' -1")
         rospy.loginfo(
@@ -311,6 +326,30 @@ class SemanticGraspController:
                 self._latest_object_points_raw = entry
         except Exception as e:
             rospy.logwarn("[pca] object_points 解析失敗: %s", e)
+
+    def _cb_observed_handover_pca(self, msg):
+        """server 重觀測回傳的交接時物件主軸（camera frame）。"""
+        try:
+            data = json.loads(msg.data)
+            if not data.get("ok", True):
+                rospy.logwarn("[metric] server 重觀測失敗: %s", data.get("error", "unknown"))
+                return
+            axis = np.array(data["axis"], dtype=float)
+            n = np.linalg.norm(axis)
+            if n < 1e-9:
+                rospy.logwarn("[metric] 觀測主軸為零向量，忽略")
+                return
+            self._observed_handover_axis = axis / n
+            self._observed_handover_frame = data.get("frame_id", "camera_color_optical_frame")
+            self._observed_handover_eig_ratio = data.get("eig_ratio")
+            rospy.loginfo("[metric] 收到交接觀測主軸 (%s): (%.3f, %.3f, %.3f) n_points=%s eig_ratio=%s",
+                          self._observed_handover_frame,
+                          self._observed_handover_axis[0],
+                          self._observed_handover_axis[1],
+                          self._observed_handover_axis[2],
+                          data.get("n_points"), data.get("eig_ratio"))
+        except Exception as e:
+            rospy.logwarn("[metric] observed_pca 解析失敗: %s", e)
 
     def _transform_points_to_base(self, points_camera, frame_id):
         """N×3 camera frame → N×3 base_frame"""
@@ -391,6 +430,23 @@ class SemanticGraspController:
                       angle_deg, self.pca_strategy,
                       "server" if grip_end_3d_base is not None else "geometric")
         return angle_deg
+
+    @staticmethod
+    def _pca_axis_3d(points_base):
+        """回傳點雲的完整 3D 第一主軸（單位向量），不壓平 Z。
+        供交接姿態誤差指標使用，能反映上下傾斜。points_base: N×3 numpy。"""
+        if points_base is None or len(points_base) < 10:
+            return None
+        c = points_base - points_base.mean(axis=0)
+        try:
+            evals, evecs = np.linalg.eigh(np.cov(c.T))
+        except np.linalg.LinAlgError:
+            return None
+        axis = evecs[:, int(np.argmax(evals))]
+        n = np.linalg.norm(axis)
+        if n < 1e-9:
+            return None
+        return axis / n
 
     def _select_reachable_candidate(self, candidates, frame_id):
         """IK 可達性篩選：對每個候選算出 pre-grasp pose 並呼叫 IK service，
@@ -1569,6 +1625,13 @@ class SemanticGraspController:
         self._active_handover_orientation = None
         self._phase2_start_time = None
         self._phase2_release_done = False
+        # 清空姿態誤差指標
+        self._pca_axis_at_grasp = None
+        self._grasp_orientation = None
+        self._observed_handover_axis = None
+        self._observed_handover_frame = None
+        self._observed_handover_eig_ratio = None
+        self._handover_orientation_error_deg = None
 
     def _get_recent_hand_state(self):
         state = self._latest_hand_state
@@ -1760,6 +1823,76 @@ class SemanticGraspController:
         else:
             rospy.logerr("[p2p] 無法到達待機點，請手動確認安全")
 
+    def _request_and_compute_handover_error(self):
+        """到達交接位置時，請求 server 重觀測物件主軸，並比對 3D 姿態誤差。"""
+        if self._pca_axis_at_grasp is None or self._grasp_orientation is None \
+                or self._active_handover_orientation is None:
+            rospy.logwarn("[metric] 缺少 baseline 主軸或抓取/交接方向，略過姿態誤差計算")
+            return
+
+        # 觸發 server 重觀測（client_camera 端會快照當前影格並走 ZMQ）
+        self._observed_handover_axis = None
+        self._observed_handover_frame = None
+        self._observed_handover_eig_ratio = None
+        try:
+            self.handover_pca_request_pub.publish(String(data="handover_pca"))
+        except Exception as e:
+            rospy.logwarn("[metric] 發布 request_pca 失敗: %s", e)
+            return
+
+        # 短輪詢等待觀測結果（非阻塞流程，此處只等有限時間）
+        deadline = rospy.Time.now() + rospy.Duration(float(self.handover_pca_timeout_s))
+        rate = rospy.Rate(20)
+        while self._observed_handover_axis is None and rospy.Time.now() < deadline \
+                and not rospy.is_shutdown():
+            rate.sleep()
+
+        if self._observed_handover_axis is None:
+            rospy.logwarn("[metric] %.1fs 內未收到 server 重觀測主軸，姿態誤差 = N/A",
+                          float(self.handover_pca_timeout_s))
+            return
+
+        self._compute_handover_object_error()
+
+    def _compute_handover_object_error(self):
+        """比對『理想旋轉後主軸』與『實際觀測主軸』的 3D 夾角。"""
+        # 1) 觀測軸轉到 base（僅取旋轉部分）
+        try:
+            tf_c2b = self.tfbuf.lookup_transform(
+                self.base_frame, self._observed_handover_frame,
+                rospy.Time(0), rospy.Duration(1.0))
+        except Exception as e:
+            rospy.logwarn("[metric] 觀測軸 TF 轉換失敗: %s", e)
+            return
+        q = tf_c2b.transform.rotation
+        R_c2b = quaternion_matrix([q.x, q.y, q.z, q.w])[:3, :3]
+        a_measured = R_c2b.dot(self._observed_handover_axis)
+        a_measured /= (np.linalg.norm(a_measured) + 1e-12)
+
+        # 2) 理想軸 = R_delta · a_table，R_delta = G_handover ⊗ G_grasp⁻¹
+        qg = self._grasp_orientation
+        qh = self._active_handover_orientation
+        q_grasp = [qg.x, qg.y, qg.z, qg.w]
+        q_handover = [qh.x, qh.y, qh.z, qh.w]
+        from tf.transformations import quaternion_inverse
+        q_delta = quaternion_multiply(q_handover, quaternion_inverse(q_grasp))
+        R_delta = quaternion_matrix(q_delta)[:3, :3]
+        a_ideal = R_delta.dot(self._pca_axis_at_grasp)
+        a_ideal /= (np.linalg.norm(a_ideal) + 1e-12)
+
+        # 3) 3D 夾角（主軸無方向性 → 取絕對值 → 0–90°）
+        d = min(1.0, abs(float(np.dot(a_ideal, a_measured))))
+        err = math.degrees(math.acos(d))
+        self._handover_orientation_error_deg = err
+
+        eig = self._observed_handover_eig_ratio
+        rospy.loginfo(
+            "[metric] 交接物件姿態 3D 誤差: %.2f° "
+            "(理想 (%.3f,%.3f,%.3f) vs 實際 (%.3f,%.3f,%.3f), eig_ratio=%s)",
+            err, a_ideal[0], a_ideal[1], a_ideal[2],
+            a_measured[0], a_measured[1], a_measured[2],
+            ("%.1f" % eig) if eig is not None else "N/A")
+
     def _log_combined_timing_summary(self, phase2_total_s):
         p1 = self._phase1_timing or {}
         client_total_s = p1.get("client_total_s")
@@ -1783,6 +1916,9 @@ class SemanticGraspController:
         rospy.loginfo("  Phase2 抓取執行總時間: %.2f s", phase2_total_s)
         rospy.loginfo("  ---------------------------")
         rospy.loginfo("  總計（推論+執行）: %.2f s", inference_total_s + phase2_total_s)
+        v = self._handover_orientation_error_deg
+        rospy.loginfo("  交接物件姿態 3D 誤差: %s",
+                      ("%.2f°" % v) if v is not None else "N/A")
         rospy.loginfo("================================")
 
     def _prompt_ready(self):
@@ -1936,6 +2072,16 @@ class SemanticGraspController:
         # ── 動作 D.5：PCA 旋轉（合入交接姿態，Step E 一次到位）────────────── #
         # pca_rotation_enabled=false (預設) → 整段 no-op，不影響現有流程
         _grasp_orientation_pre_pca = self._active_handover_orientation  # 備份：無 PCA 的原始抓取方向
+        # 姿態誤差指標 baseline：記錄 PCA 前的抓取方向與物件 3D 主軸（不論 pca_rotation 是否啟用）
+        self._grasp_orientation = _grasp_orientation_pre_pca
+        if self._latest_object_points_raw is not None:
+            _raw_base = self._latest_object_points_raw
+            _pts_base_metric = self._transform_points_to_base(
+                _raw_base["points"], _raw_base["frame_id"])
+            self._pca_axis_at_grasp = self._pca_axis_3d(_pts_base_metric)
+            if self._pca_axis_at_grasp is not None:
+                rospy.loginfo("[metric] baseline 物件 3D 主軸(base): (%.3f, %.3f, %.3f)",
+                              *self._pca_axis_at_grasp)
         if self.pca_rotation_enabled and self._latest_object_points_raw is not None:
             raw = self._latest_object_points_raw
             pts_base = self._transform_points_to_base(raw["points"], raw["frame_id"])
@@ -2079,6 +2225,8 @@ class SemanticGraspController:
             active_handover_pose.pose.position.x,
             active_handover_pose.pose.position.y,
             active_handover_pose.pose.position.z)
+        # 交接姿態誤差指標：請求 server 重觀測物件、比對 3D 主軸
+        self._request_and_compute_handover_error()
         ok, active_handover_pose = self._track_and_wait_for_handover(
             active_handover_pose,
             handover_orientation=self._active_handover_orientation)

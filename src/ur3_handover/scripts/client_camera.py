@@ -52,6 +52,10 @@ class AnyGraspROSClient:
         self.object_points_pub = rospy.Publisher('/anygrasp/object_points', String, queue_size=1)
         self.brain_trigger_pub = rospy.Publisher('/system/trigger_llm', String, queue_size=1)
         self.brain_done_sub = rospy.Subscriber('/system/llm_done', String, self.brain_done_callback, queue_size=1)
+        # 交接姿態誤差指標：控制器到位時請求重觀測物件 PCA 主軸
+        self.observed_pca_pub = rospy.Publisher('/handover/observed_pca', String, queue_size=1)
+        self.handover_pca_sub = rospy.Subscriber(
+            '/handover/request_pca', String, self._cb_handover_pca_request, queue_size=1)
         self.color_sub = rospy.Subscriber("/camera/color/image_raw", Image, self.color_callback)
         self.depth_sub = rospy.Subscriber("/camera/aligned_depth_to_color/image_raw", Image, self.depth_callback)
 
@@ -396,6 +400,77 @@ class AnyGraspROSClient:
             self.sending = False
             self.send_done = True
             self.send_count += 1
+
+    def _cb_handover_pca_request(self, msg):
+        """控制器到達交接位置時觸發：重觀測物件 3D 主軸供姿態誤差指標。"""
+        threading.Thread(target=self._handover_pca_worker, daemon=True).start()
+
+    def _publish_handover_pca_error(self, reason):
+        print(f"⚠️ handover_pca 失敗: {reason}")
+        try:
+            self.observed_pca_pub.publish(json.dumps({"ok": False, "error": reason}))
+        except Exception as e:
+            print(f"handover_pca error 發布失敗: {e}")
+
+    def _handover_pca_worker(self):
+        """快照當前影格，送 server 跑 OWL+SAM（跳過 Gemini）取物件 3D 主軸。
+        用獨立 REQ socket，避免與主抓取流程共用的 socket 競爭。"""
+        if self.cv_color is None or self.cv_depth is None:
+            self._publish_handover_pca_error("no camera frame")
+            return
+        if self.fx is None:
+            self._publish_handover_pca_error("no intrinsics")
+            return
+        name = self.last_vlm_target or (self.last_vlm_result or {}).get("object_name") or "object"
+        color = self.cv_color.copy()
+        depth = self.cv_depth.copy()
+        ok, encoded = cv2.imencode('.png', color)
+        if not ok:
+            self._publish_handover_pca_error("png encode failed")
+            return
+        payload = {
+            'mode': 'handover_pca',
+            'object_name': name,
+            'color_png': encoded,
+            'depth': depth,
+            'intrinsics': {'fx': self.fx, 'fy': self.fy, 'cx': self.cx, 'cy': self.cy},
+        }
+        print(f"🧭 送 handover_pca 重觀測請求：'{name}'")
+        sock = self.context.socket(zmq.REQ)
+        sock.setsockopt(zmq.RCVTIMEO, ZMQ_RECV_TIMEOUT_MS)
+        sock.setsockopt(zmq.SNDTIMEO, ZMQ_RECV_TIMEOUT_MS)
+        sock.setsockopt(zmq.LINGER, 0)
+        sock.connect(self.server_addr)
+        try:
+            sock.send(zlib.compress(pickle.dumps(payload)))
+            result = sock.recv_pyobj()
+        except zmq.Again:
+            self._publish_handover_pca_error("zmq timeout")
+            return
+        except Exception as e:
+            self._publish_handover_pca_error(f"zmq error: {e}")
+            return
+        finally:
+            sock.close()
+
+        def _to_list(v):
+            if v is None:
+                return None
+            return v.tolist() if hasattr(v, "tolist") else list(v)
+
+        axis = _to_list(result.get('axis'))
+        out = {
+            'ok': bool(result.get('ok', result.get('status') == 'success')) and axis is not None,
+            'axis': axis,
+            'frame_id': result.get('frame_id', 'camera_color_optical_frame'),
+            'centroid': _to_list(result.get('centroid')),
+            'n_points': result.get('n_points'),
+            'eig_ratio': result.get('eig_ratio'),
+        }
+        if axis is None:
+            out['error'] = result.get('error', 'server returned no axis')
+        self.observed_pca_pub.publish(json.dumps(out))
+        print(f"🧭 handover_pca 回傳: ok={out['ok']} axis={out['axis']} eig_ratio={out['eig_ratio']}")
 
     def _send_worker(self, mode, color, depth_raw, best_mask, bbox, name):
         """背景執行緒：依模式發送到遠端 server"""

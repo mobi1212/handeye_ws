@@ -55,7 +55,7 @@ semantic_handover:
 
   # Edit these on site to tune the handover zone quickly.
   handover_zone_center_xyz: [-0.2, 0.4, 0.1]            # 交接區盒子中心，base_link 座標系
-  handover_zone_half_extents_xyz: [0.3, 0.1, 0.08]      # 交接區半長寬高；實際盒子大小是這組數值的 2 倍
+  handover_zone_half_extents_xyz: [0.3, 0.125, 0.08]      # 交接區半長寬高；實際盒子大小是這組數值的 2 倍
   handover_zone_yaw_deg: 40.0                            # 交接區盒子繞 base_link Z 軸旋轉角度
   handover_zone_visible: true                            # 是否在 RViz 顯示交接區盒子
   handover_zone_color_rgba: [0.1, 0.5, 1.0, 0.5]         # 交接區盒子顏色與透明度 [R,G,B,A]
@@ -79,8 +79,9 @@ semantic_handover:
   release_timeout: 300.0                                 # 等待放開指令的最長秒數，逾時保持夾持
   handover_fallback_orientation: true                    # 交接區規劃失敗時，自動清除抓取方向改用預設俯抓方向（default_handover_pose rpy_deg）重試一次
   grasp_candidate_topk: 3                                # IK 可達性篩選最多檢查幾個候選（server 最多送 10）
-  pca_rotation_enabled: false                            # 抬升後旋轉握持端朝向交接區；先確認流程正常再開啟
+  pca_rotation_enabled: true                            # 抬升後旋轉握持端朝向交接區；先確認流程正常再開啟
   pca_strategy: functional_end                           # functional_end（需 server 送 grip_end_px）或 geometric
   pca_min_angle_deg: 15.0                                # 計算角度小於此值不旋轉（避免微小抖動）
+  handover_pca_timeout_s: 5.0                            # 交接姿態誤差指標：等待 server 重觀測物件主軸的逾時秒數
   grasp_depth: 0.05                                      # AnyGrasp 抓取深度偏移（公尺）；改後存檔即自動重載
   grip_force: 255                                        # 夾爪夾緊力道（0–235）；改後存檔即自動重載

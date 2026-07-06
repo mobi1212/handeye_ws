@@ -11,6 +11,7 @@ this repository.
 - Code walkthrough for classmates: `docs/CODE_WALKTHROUGH_2026-05-25.md`
 - Bugfix priority backlog: `docs/BUGFIX_PRIORITY_2026-05-19.md`
 - Repo/submodule setup: `docs/REPO_SETUP_AND_SUBMODULE_GUIDE.md`
+- Server handover-PCA metric node (to build): `docs/SERVER_HANDOVER_PCA_GUIDE.md`
 
 Do not duplicate long operator instructions here. If a task is about running
 the system, refer to the documents above first.
